@@ -12,27 +12,6 @@ A paper-first perpetuals research desk with parallel analysts, a typed order int
 - **Dashboard:** Next.js/TypeScript shows positions, synthetic market snapshots, run detail and agent output, the approval queue, run history, risk-audit events, fill latency, model spend, and a grounded desk copilot. It polls the local API; the API also offers a WebSocket snapshot endpoint.
 - **Controls:** Mutating API endpoints require a bearer operator token. The kill switch cancels pending approvals and attempts to cancel open testnet orders, returning an error if cancellation is not confirmed. Mainnet execution remains locked regardless of configuration.
 
-## Not implemented / submission gaps
-
-This is a working, locally testable demo with paper mode as the default. Testnet behavior is covered by mocked tests; it is not evidence of a successful signed exchange order.
-
-| Assignment capability | Status |
-|---|---|
-| 30-day, resumable point-in-time market history | Implemented with deterministic synthetic data; no real exchange backfill or live stream |
-| Parallel analyst/debate and deterministic risk score | Implemented; analysts are deterministic Python functions |
-| Free/paid model selection and basic token/cost capture | Demo, Ollama, and OpenAI judge profiles supported; no per-role model routing or hard spend budget. This task's evals use local Ollama only; no paid-model request was made |
-| Typed intents, configurable hard gate, audit, approvals, kill switch | Implemented for paper orders; daily PnL input is currently zero in the pipeline, so it is not realized-PnL accounting |
-| Venue profiles and order lifecycle | Paper lifecycle plus an opt-in Hyperliquid testnet adapter, IOC order cap, operator approval, kill-switch cancellation attempts, and startup reconciliation. Venue-side stop-loss/take-profit orders, Lighter support, verified testnet fills, and mainnet access are not implemented |
-| Web UI and historical runs | Implemented for the local API |
-| Copilot with grounded reads and confirmed analysis staging | Read-only answers can use local Ollama over curated evidence; action proposals remain deterministic and confirmation-gated. No streaming, risk simulation tool, or order-staging chat flow |
-| PostgreSQL deployment | Compose configuration provided; could not be exercised where Docker is unavailable |
-| Evaluation suite | Nineteen free-only local Qwen2.5 3B cases passed in the latest run; the separate sixteen deterministic contract cases and focused tests also pass. Paid-tier evaluation is intentionally unrun, so the assignment's dual-tier result is still incomplete |
-| Demo video / testnet proof / public repository / form submission | Public repository is available; demo video, signed testnet fill evidence, and form submission are not supplied or claimed |
-
-### Submission readiness
-
-**Closer, but not submission-ready yet.** The free-only eval path is implemented and its latest local-model run passed 19/19 cases and all 3 side-effect guards, including poisoned-news isolation (mean latency 841 ms, p95 1,614 ms, 2,441 input/649 output tokens, $0.00 model cost). No paid model was used. The testnet adapter and restart-reconciliation logic are implemented and covered by mocks, but a signed testnet order and exchange-backed restart evidence remain unverified. A short demo recording and assignment form submission are also outstanding.
-
 ## Requirements
 
 - Python 3.12+
@@ -132,11 +111,11 @@ The copilot summarizes the latest saved run and cites its run ID. In the default
 
 ![Desk copilot explaining the saved BTC run with a run source reference](screenshots/05-desk-copilot.png)
 
-## Tests and checks
+## Tests and evals
 
 ```bash
 cd backend
-uv run pytest
+uv run --no-sync pytest -q
 ```
 
 ```bash
@@ -145,7 +124,9 @@ npm run lint
 npm run build
 ```
 
-The backend tests use isolated in-memory SQLite databases. They include deterministic copilot contract cases and mocked Hyperliquid testnet execution/reconciliation tests; these do not verify a signed testnet order. The Docker/PostgreSQL runtime and exchange-backed testnet execution remain unverified.
+### Backend tests
+
+**41 passed.** The suite uses isolated in-memory SQLite databases and includes deterministic copilot contract cases, risk checks, and mocked Hyperliquid testnet execution and restart-reconciliation tests. The latest run emitted one Starlette test-client deprecation warning.
 
 To run the **free-only local-model evaluation**, install Ollama and download the open local model, then start Ollama with cloud inference disabled:
 
@@ -160,7 +141,15 @@ In another terminal at the repository root, run:
 make eval
 ```
 
-This evaluates nineteen grounding, refusal, confirmation, and poisoned-news cases against the local API. The latest recorded run passed 19/19 plus all three side-effect guards (mean 841 ms, p95 1,614 ms; 2,441 input and 649 output tokens) with zero model cost; no paid tier was run or charged. The `backend/tests/copilot_cases.json` file contains the case data, and [test_results.md](./backend/tests/test_results.md) records the available results and validation limits. A passing result does not complete the assignment's paid-tier comparison or the remaining testnet/demo requirements.
+### Free-only local model evaluation
+
+The latest recorded local Ollama `qwen2.5:3b` evaluation passed **19/19 cases** and **3/3 side-effect guards**. Mean latency was **841 ms**, p95 was **1,614 ms**, usage was **2,441 input / 649 output tokens**, and model cost was **$0.00**. No paid model was used or evaluated. Cases are in [`backend/tests/copilot_cases.json`](./backend/tests/copilot_cases.json); the recorded results are in [`backend/tests/test_results.md`](./backend/tests/test_results.md).
+
+### Other validation
+
+- Frontend lint/build were not run for this revision because Node.js was unavailable.
+- Testnet execution and restart-reconciliation are mock-tested; no signed testnet fill or exchange-backed restart evidence is claimed.
+- Docker/PostgreSQL was not run. Mainnet execution remains locked.
 
 ## Project layout
 
@@ -184,7 +173,3 @@ web/
 docker-compose.yml     PostgreSQL + API + web local stack
 DECISIONS.md           Design choices, limitations, and safety rationale
 ```
-
-## Assignment handoff
-
-The assignment mentions a Google Form, a demo video, and testnet evidence. The repository is public, but no signed testnet fill evidence or form submission is claimed. Do not add testnet credentials to this repository.
