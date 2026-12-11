@@ -96,6 +96,40 @@ Secrets must not be committed. Model choice only affects the research judge; cod
 
 Use the interactive OpenAPI page at `/docs`. The authorization header format for protected routes is `Bearer <OPERATOR_TOKEN>`.
 
+## Walkthrough
+
+These screenshots were captured from the local browser demo. All market values are synthetic, and the order flow shown is paper-only.
+
+### 1. Trading desk with an order awaiting review
+
+The overview shows the simulated equity, open-position count, pending-approval count, and model spend. Below that are the synthetic BTC/ETH/SOL market cards and a BTC sell proposal that passed the initial risk gate but is still waiting for an operator.
+
+![Trading desk overview with synthetic markets and a pending BTC paper order](screenshots/01-trading-desk-pending.png)
+
+### 2. Research run and risk checks
+
+This run detail shows the market snapshot and its synthetic source, the three analyst summaries, the demo judge's sell decision and confidence score, and individual risk-gate checks. The score is a comparison value, not a probability of success.
+
+![BTC research run awaiting operator approval, with analyst evidence, decision, and risk-gate checks](screenshots/02-research-run.png)
+
+### 3. Completed paper run
+
+This saved BTC run is marked filled by the local paper venue. Its detail view shows the market snapshot, analyst evidence, and deterministic risk checks; it is not a live exchange fill.
+
+![Filled BTC research run showing its market snapshot, analyst evidence, and passing paper risk checks](screenshots/03-paper-fill.png)
+
+### 4. Audit history
+
+The event log shows the latest approval recheck and previous paper fills. The newest pending run was rejected at the second risk check and was not filled; the latency shown is measured inside the local paper simulator, not at an exchange.
+
+![Audit event log showing the latest rejected risk recheck and previous paper activity](screenshots/04-audit-history.png)
+
+### 5. Desk copilot response
+
+The copilot summarizes the latest saved run and cites its run ID. In the default demo this is a deterministic local tool response, not an external LLM's trading recommendation.
+
+![Desk copilot explaining the saved BTC run with a run source reference](screenshots/05-desk-copilot.png)
+
 ## Tests and checks
 
 ```bash
@@ -136,4 +170,4 @@ DECISIONS.md           Design choices, limitations, and safety rationale
 
 ## Assignment handoff
 
-The assignment mentions a Google Form, public GitHub URL, demo video, and testnet evidence. Those external actions are not completed: no form URL/destination, repository destination, testnet credentials, or authorization were provided. This README reports the implementation honestly and does not claim live execution evidence.
+The assignment mentions a Google Form, a demo video, and testnet evidence. This repository is public, but no form URL or testnet authorization/credentials were provided. The assignment has not been submitted through the form, and no testnet execution evidence is claimed.
