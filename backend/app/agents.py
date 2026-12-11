@@ -11,6 +11,11 @@ from app.model_gateway import choose_research_side
 from app.risk import evaluate_risk
 from app.schemas import OrderIntent
 from app.settings import Settings
+from app.venue import (
+    TESTNET_ORDER_NOTIONAL_CAP,
+    HyperliquidTestnetVenue,
+    order_filled_notional,
+)
 
 
 def _market_analyst(snapshot):
@@ -61,24 +66,42 @@ def _setting(session, key, default="false"):
     return row.value if row else default
 
 
-def _exposure(session, symbol=None):
-    orders = list(session.scalars(select(TradeOrder).where(TradeOrder.status == "filled")))
+def _exposure(session, symbol=None, network="paper"):
+    orders = list(session.scalars(select(TradeOrder).where(TradeOrder.network == network)))
     symbol_value = 0.0
     total = 0.0
     for order in orders:
-        amount = float(order.notional_usd)
+        amount = order_filled_notional(order)
         total += amount
         if order.symbol == symbol:
             symbol_value += amount
     return symbol_value, total
 
 
-def run_analysis(session: Session, symbol: str, as_of_input: str | None, settings: Settings):
+def run_analysis(
+    session: Session,
+    symbol: str,
+    as_of_input: str | None,
+    settings: Settings,
+    venue: HyperliquidTestnetVenue | None = None,
+):
     started = perf_counter()
     as_of = parse_as_of(as_of_input)
     snapshot = read_market_snapshot(session, symbol, as_of)
     if snapshot is None:
         raise ValueError(f"No {symbol} market data exists at or before {as_of.isoformat()}")
+    if settings.venue == "hyperliquid" and settings.network == "testnet":
+        if venue is None:
+            raise RuntimeError("Hyperliquid testnet market adapter is unavailable")
+        historical = snapshot
+        snapshot = {
+            **historical,
+            **venue.market_snapshot(symbol),
+            "as_of": historical["as_of"],
+            "candles": historical["candles"],
+            "funding_history": historical["funding_history"],
+            "news": historical["news"],
+        }
 
     with ThreadPoolExecutor(max_workers=3) as executor:
         futures = [
@@ -138,27 +161,29 @@ def run_analysis(session: Session, symbol: str, as_of_input: str | None, setting
         }
     else:
         mark = float(snapshot["mark_price"])
-        notional = 250.0
+        testnet_target = settings.venue == "hyperliquid" and settings.network == "testnet"
+        notional = TESTNET_ORDER_NOTIONAL_CAP if testnet_target else 250.0
         is_buy = side == "buy"
         selected_argument = bull_argument if is_buy else bear_argument
         stop = mark * (0.985 if is_buy else 1.015)
         target = mark * (1.03 if is_buy else 0.97)
+        limit_price = mark * (1.001 if is_buy else 0.999) if testnet_target else mark
         intent = OrderIntent(
-            client_order_id=f"desk-{uuid4().hex}",
+            client_order_id=f"0x{uuid4().hex}" if testnet_target else f"desk-{uuid4().hex}",
             symbol=symbol,
             side=side,
             notional_usd=notional,
             order_type="limit",
-            limit_price=mark,
+            limit_price=limit_price,
             leverage=2.0,
             stop_loss=stop,
             take_profit=target,
             reduce_only=False,
-            time_in_force="GTC",
+            time_in_force="IOC" if testnet_target else "GTC",
             thesis=selected_argument["argument"],
             invalidation="The mark crosses the attached stop-loss level.",
         )
-        symbol_exposure, total_exposure = _exposure(session, symbol)
+        symbol_exposure, total_exposure = _exposure(session, symbol, settings.network)
         kill_switch = _setting(session, "kill_switch") == "true"
         gate = evaluate_risk(
             intent,
@@ -185,7 +210,7 @@ def run_analysis(session: Session, symbol: str, as_of_input: str | None, setting
             status=order_status,
             notional_usd=notional,
             leverage=intent.leverage,
-            limit_price=mark,
+            limit_price=intent.limit_price,
             stop_loss=stop,
             take_profit=target,
             reduce_only=False,

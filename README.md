@@ -2,25 +2,19 @@
 
 A paper-first perpetuals research desk with parallel analysts, a typed order intent, a deterministic risk gate, human approval, an append-only audit trail, and a Next.js operator dashboard.
 
-**New to programming? Start with the [Beginner's Guide](./BEGINNER_GUIDE.md)** for a plain-English project overview, file map, step-by-step run instructions, dashboard walkthrough, and Docker explanation.
-
-For a timed, screen-by-screen presentation script explaining the dashboard and its numbers, see the [Demo Walkthrough](./DEMO_WALKTHROUGH.md).
-
-For a requirement-by-requirement completion report, observed browser results, and remaining work, see [tasks.md](./tasks.md).
-
-> **Safety and data notice:** The included market history and news are synthetic demo data. The only executor is the local paper venue. There is no exchange adapter, live market feed, testnet trading, or mainnet execution in this deliverable. Do not treat its output as investment advice.
+> **Safety and data notice:** The included historical market data and news are synthetic demo data. Paper mode is the default. An opt-in Hyperliquid testnet adapter reads testnet market/account data and can submit approved, immediate-or-cancel testnet orders capped at $15. No mainnet adapter or mainnet account access is implemented; the mainnet lock is unconditional. No signed testnet fill is claimed as evidence. Do not treat output as investment advice.
 
 ## What is implemented
 
 - **API and persistence:** FastAPI, SQLAlchemy, SQLite for local development, and PostgreSQL in Docker Compose. Startup seeds a resumable/idempotent 30-day hourly synthetic history for BTC, ETH, and SOL with candle, funding, open-interest, mark, order-book, and timestamped demo-news fields. Point-in-time queries exclude rows later than the requested cutoff.
 - **Research run:** Three independent analyst functions execute in parallel. Bull/bear scores and the funding/open-interest crowding score are computed in code. The judge profile can be deterministic demo, local Ollama, or OpenAI; model responses are schema-validated and get one repair attempt. Raw news titles are excluded from model judge prompts. Run records include evidence, token usage, estimated cost, and latency.
-- **Order safety:** Candidate intents are typed and checked against symbol, order size, total and symbol exposure, leverage, price band, market freshness, stop-loss, daily-loss input, kill switch, network, and mainnet-lock checks. Passing intents wait for an operator; approval re-runs the gate and then the paper venue fills the order. Repeated approval of an already-filled order returns its existing fill.
+- **Order safety:** Candidate intents are typed and checked against symbol, order size, total and symbol exposure, leverage, price band, market freshness, stop-loss, daily-loss input, kill switch, network, and mainnet-lock checks. Passing intents wait for an operator; approval re-runs the gate before execution. Paper orders are simulated; testnet orders require an explicit operator approval and are restricted to IOC orders under a hard $15 notional cap.
 - **Dashboard:** Next.js/TypeScript shows positions, synthetic market snapshots, run detail and agent output, the approval queue, run history, risk-audit events, fill latency, model spend, and a grounded desk copilot. It polls the local API; the API also offers a WebSocket snapshot endpoint.
-- **Controls:** Mutating API endpoints require a bearer operator token. The kill switch cancels pending paper approvals. Testnet and mainnet execution are explicitly blocked; setting a network variable is not an exchange integration.
+- **Controls:** Mutating API endpoints require a bearer operator token. The kill switch cancels pending approvals and attempts to cancel open testnet orders, returning an error if cancellation is not confirmed. Mainnet execution remains locked regardless of configuration.
 
 ## Not implemented / submission gaps
 
-This is a working, locally testable paper-mode slice, not a fully connected trading system.
+This is a working, locally testable demo with paper mode as the default. Testnet behavior is covered by mocked tests; it is not evidence of a successful signed exchange order.
 
 | Assignment capability | Status |
 |---|---|
@@ -28,16 +22,16 @@ This is a working, locally testable paper-mode slice, not a fully connected trad
 | Parallel analyst/debate and deterministic risk score | Implemented; analysts are deterministic Python functions |
 | Free/paid model selection and basic token/cost capture | Demo, Ollama, and OpenAI judge profiles supported; no per-role model routing or hard spend budget. This task's evals use local Ollama only; no paid-model request was made |
 | Typed intents, configurable hard gate, audit, approvals, kill switch | Implemented for paper orders; daily PnL input is currently zero in the pipeline, so it is not realized-PnL accounting |
-| Venue profiles and order lifecycle | Paper lifecycle only; no Hyperliquid/Lighter adapter, testnet fills, restart reconciliation against a venue, or mainnet account reads |
+| Venue profiles and order lifecycle | Paper lifecycle plus an opt-in Hyperliquid testnet adapter, IOC order cap, operator approval, kill-switch cancellation attempts, and startup reconciliation. Venue-side stop-loss/take-profit orders, Lighter support, verified testnet fills, and mainnet access are not implemented |
 | Web UI and historical runs | Implemented for the local API |
 | Copilot with grounded reads and confirmed analysis staging | Read-only answers can use local Ollama over curated evidence; action proposals remain deterministic and confirmation-gated. No streaming, risk simulation tool, or order-staging chat flow |
 | PostgreSQL deployment | Compose configuration provided; could not be exercised where Docker is unavailable |
 | Evaluation suite | Nineteen free-only local Qwen2.5 3B cases passed in the latest run; the separate sixteen deterministic contract cases and focused tests also pass. Paid-tier evaluation is intentionally unrun, so the assignment's dual-tier result is still incomplete |
-| Demo video / testnet proof / public repository / form submission | Not supplied or claimed |
+| Demo video / testnet proof / public repository / form submission | Public repository is available; demo video, signed testnet fill evidence, and form submission are not supplied or claimed |
 
 ### Submission readiness
 
-**Closer, but not submission-ready yet.** The free-only eval path is implemented and its latest local-model run passed 19/19 cases and all 3 side-effect guards, including poisoned-news isolation (mean latency 841 ms, p95 1,614 ms, 2,441 input/649 output tokens, $0.00 model cost). No paid model was used. The major remaining blockers are a real testnet venue adapter and run, restart reconciliation, a short demo recording with testnet evidence, and submission through the assignment form. The current deliverable remains paper-only.
+**Closer, but not submission-ready yet.** The free-only eval path is implemented and its latest local-model run passed 19/19 cases and all 3 side-effect guards, including poisoned-news isolation (mean latency 841 ms, p95 1,614 ms, 2,441 input/649 output tokens, $0.00 model cost). No paid model was used. The testnet adapter and restart-reconciliation logic are implemented and covered by mocks, but a signed testnet order and exchange-backed restart evidence remain unverified. A short demo recording and assignment form submission are also outstanding.
 
 ## Requirements
 
@@ -48,7 +42,7 @@ This is a working, locally testable paper-mode slice, not a fully connected trad
 
 ## Run locally (SQLite, paper mode)
 
-1. Copy `.env.example` to `.env` at the project root if you do not already have a project `.env`. For a local-only demo the example token is `local-demo-change-me`; replace it before exposing the service to any network.
+1. Configure settings in an ignored project `.env` file or in the process environment. For a local-only demo the default token is `local-demo-change-me`; replace it before exposing the service to any network. Never commit credentials.
 2. Start the API:
 
    ```bash
@@ -69,9 +63,13 @@ This is a working, locally testable paper-mode slice, not a fully connected trad
 
 The local database is `backend/data/desk.db`. No exchange credentials are required for demo mode.
 
+### Optional Hyperliquid testnet mode
+
+Testnet is opt-in. Set `VENUE=hyperliquid` and `NETWORK=testnet` in the ignored `.env` file or process environment. Configure `HYPERLIQUID_TESTNET_PRIVATE_KEY` with a testnet-only signing key and, when needed for account reads and reconciliation, `HYPERLIQUID_TESTNET_ACCOUNT_ADDRESS` with the corresponding account address. Do not use a mainnet key or commit either value. The adapter is hard-wired to Hyperliquid's testnet endpoint, requires operator approval, uses IOC orders, and enforces a $15 cap (with a $10 minimum after size rounding); the mainnet path remains locked. A successful mocked test does not constitute a real testnet fill.
+
 ## Run the Compose profile (PostgreSQL)
 
-Create the ignored `.env` file from `.env.example` if needed, change the demo token and database password, then run:
+Create the ignored `.env` file if needed, set a private demo token and database password, then run:
 
 ```bash
 docker compose up --build
@@ -147,7 +145,7 @@ npm run lint
 npm run build
 ```
 
-The backend tests use isolated in-memory SQLite databases. Sixteen deterministic copilot cases check grounding, source references, unknown requests, and confirmation gates. These are endpoint contract tests, not human-rated LLM evaluations. The Docker/PostgreSQL runtime and any live/testnet venue remain unverified and intentionally disabled.
+The backend tests use isolated in-memory SQLite databases. They include deterministic copilot contract cases and mocked Hyperliquid testnet execution/reconciliation tests; these do not verify a signed testnet order. The Docker/PostgreSQL runtime and exchange-backed testnet execution remain unverified.
 
 To run the **free-only local-model evaluation**, install Ollama and download the open local model, then start Ollama with cloud inference disabled:
 
@@ -162,7 +160,7 @@ In another terminal at the repository root, run:
 make eval
 ```
 
-This evaluates nineteen grounding, refusal, confirmation, and poisoned-news cases against the local API. The latest run passed 19/19 plus all three side-effect guards (mean 841 ms, p95 1,614 ms; 2,441 input and 649 output tokens) with zero model cost; no paid tier was run or charged. The `backend/evals/copilot_cases.json` file contains the case data. A passing result does not complete the assignment's paid-tier comparison or the remaining testnet/demo requirements.
+This evaluates nineteen grounding, refusal, confirmation, and poisoned-news cases against the local API. The latest recorded run passed 19/19 plus all three side-effect guards (mean 841 ms, p95 1,614 ms; 2,441 input and 649 output tokens) with zero model cost; no paid tier was run or charged. The `backend/tests/copilot_cases.json` file contains the case data, and [test_results.md](./backend/tests/test_results.md) records the available results and validation limits. A passing result does not complete the assignment's paid-tier comparison or the remaining testnet/demo requirements.
 
 ## Project layout
 
@@ -178,17 +176,15 @@ backend/
     risk.py            Deterministic hard risk gate
     schemas.py         Typed request and order-intent models
     settings.py        Environment/.env configuration
-    venue.py           Paper order-state transitions and fills
-  evals/               Model evaluation scenarios in copilot_cases.json
-  tests/               API lifecycle, risk, data, execution, pipeline, and contract cases
+    venue.py           Paper venue and opt-in Hyperliquid testnet adapter
+  tests/               API, risk, data, execution, pipeline, and model evaluation cases/results
 web/
   src/app/page.tsx     Operator dashboard and desk copilot
   src/app/globals.css  Dashboard styling and responsive layout
 docker-compose.yml     PostgreSQL + API + web local stack
-.env.example           Local example settings (contains demo-only credentials)
 DECISIONS.md           Design choices, limitations, and safety rationale
 ```
 
 ## Assignment handoff
 
-The assignment mentions a Google Form, a demo video, and testnet evidence. This repository is public, but no form URL or testnet authorization/credentials were provided. The assignment has not been submitted through the form, and no testnet execution evidence is claimed.
+The assignment mentions a Google Form, a demo video, and testnet evidence. The repository is public, but no signed testnet fill evidence or form submission is claimed. Do not add testnet credentials to this repository.

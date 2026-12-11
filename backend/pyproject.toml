@@ -11,6 +11,9 @@ dependencies = [
   "httpx>=0.28,<1",
   "pydantic>=2.10,<3",
   "python-dotenv>=1.0,<2",
+  "hyperliquid-python-sdk==0.24.1",
+  "eth-account>=0.13,<0.14",
+  "requests>=2.31,<3",
 ]
 
 [project.optional-dependencies]

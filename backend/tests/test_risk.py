@@ -73,3 +73,25 @@ def test_live_targets_are_blocked_and_mainnet_is_locked():
     )
     assert failed_check(testnet, "execution_target")["passed"] is False
     assert failed_check(mainnet, "mainnet_lock")["passed"] is False
+
+
+def test_hyperliquid_testnet_requires_live_market_data_and_enforces_cap():
+    settings = Settings(venue="hyperliquid", network="testnet")
+    live_market = market(source="hyperliquid-testnet")
+    result = evaluate_risk(valid_intent(notional_usd=15), live_market, settings, kill_switch=False)
+    missing_live_data = evaluate_risk(
+        valid_intent(notional_usd=15),
+        market(),
+        settings,
+        kill_switch=False,
+    )
+    oversized = evaluate_risk(
+        valid_intent(notional_usd=15.01),
+        live_market,
+        settings,
+        kill_switch=False,
+    )
+
+    assert result["passed"] is True
+    assert failed_check(missing_live_data, "execution_target")["passed"] is False
+    assert failed_check(oversized, "testnet_order_cap")["passed"] is False

@@ -1,5 +1,5 @@
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -28,6 +28,8 @@ class Settings:
     openai_model: str = "gpt-4o-mini"
     openai_input_cost_per_million: float = 0.15
     openai_output_cost_per_million: float = 0.60
+    hyperliquid_testnet_private_key: str = field(default="", repr=False)
+    hyperliquid_testnet_account_address: str = ""
     alert_webhook_url: str = ""
     allowed_origins: tuple[str, ...] = ("http://localhost:3000", "http://127.0.0.1:3000")
 
@@ -53,6 +55,8 @@ class Settings:
             openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
             openai_input_cost_per_million=float(os.getenv("OPENAI_INPUT_COST_PER_MILLION", "0.15")),
             openai_output_cost_per_million=float(os.getenv("OPENAI_OUTPUT_COST_PER_MILLION", "0.60")),
+            hyperliquid_testnet_private_key=os.getenv("HYPERLIQUID_TESTNET_PRIVATE_KEY", ""),
+            hyperliquid_testnet_account_address=os.getenv("HYPERLIQUID_TESTNET_ACCOUNT_ADDRESS", ""),
             alert_webhook_url=os.getenv("ALERT_WEBHOOK_URL", ""),
             allowed_origins=tuple(
                 origin.strip()

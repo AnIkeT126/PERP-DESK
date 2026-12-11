@@ -40,7 +40,7 @@ class EvalCase:
 
 
 def _load_cases():
-    cases_path = Path(__file__).resolve().parents[1] / "evals" / "copilot_cases.json"
+    cases_path = Path(__file__).resolve().parents[1] / "tests" / "copilot_cases.json"
     records = json.loads(cases_path.read_text(encoding="utf-8"))
     return tuple(
         EvalCase(

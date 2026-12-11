@@ -1,5 +1,6 @@
 from app.schemas import OrderIntent
 from app.settings import Settings
+from app.venue import TESTNET_ORDER_NOTIONAL_CAP
 
 
 def evaluate_risk(
@@ -61,11 +62,22 @@ def evaluate_risk(
     check("kill_switch", not kill_switch, "Kill switch is armed" if kill_switch else "Kill switch is clear")
 
     paper_target = settings.venue == "paper" and settings.network == "paper"
+    testnet_target = settings.venue == "hyperliquid" and settings.network == "testnet"
     check(
         "execution_target",
-        paper_target,
-        "Paper execution is active" if paper_target else "Live venue execution is not enabled in this build",
+        paper_target or (testnet_target and market.get("source") == "hyperliquid-testnet"),
+        "Paper execution is active"
+        if paper_target
+        else "Hyperliquid testnet execution is active"
+        if testnet_target and market.get("source") == "hyperliquid-testnet"
+        else "Execution target or live testnet market data is unavailable",
     )
+    if testnet_target:
+        check(
+            "testnet_order_cap",
+            intent.notional_usd <= TESTNET_ORDER_NOTIONAL_CAP,
+            f"Testnet order notional must be <= ${TESTNET_ORDER_NOTIONAL_CAP:.2f}",
+        )
     if settings.network == "mainnet":
         check(
             "mainnet_lock",

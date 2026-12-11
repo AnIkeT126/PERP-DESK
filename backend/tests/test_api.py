@@ -7,6 +7,62 @@ from fastapi.testclient import TestClient
 from app.database import TradingRun
 from app.main import create_app
 from app.settings import Settings
+from app.venue import VenueExecutionError, transition_order
+
+
+class FakeTestnetVenue:
+    def __init__(self, *, fail_submission=False, reconciliation_status=None):
+        self.execution_calls = []
+        self.fail_submission = fail_submission
+        self.reconciliation_status = reconciliation_status
+
+    def market_snapshot(self, symbol):
+        return {
+            "symbol": symbol,
+            "mark_price": 100.0,
+            "funding_rate": 0.0001,
+            "open_interest": 20.0,
+            "open_interest_change_24h": 0.0,
+            "return_24h": 0.1,
+            "stale_seconds": 0.0,
+            "data_timestamp": "2026-01-01T00:00:00Z",
+            "source": "hyperliquid-testnet",
+            "size_decimals": 4,
+        }
+
+    def execute(self, session, order, market):
+        self.execution_calls.append(order.id)
+        transition_order(order, "submitted")
+        if self.fail_submission:
+            session.commit()
+            raise VenueExecutionError("Test order submission outcome is unknown")
+        transition_order(order, "acknowledged")
+        transition_order(order, "filled")
+        order.fill_price = order.limit_price
+        order.intent = {
+            **order.intent,
+            "filled_notional_usd": order.notional_usd,
+            "venue_order_id": "test-oid",
+        }
+        session.commit()
+        return order
+
+    def reconcile_order(self, session, order):
+        if self.reconciliation_status == "filled" and order.status != "filled":
+            if order.status == "submitted":
+                transition_order(order, "acknowledged")
+            transition_order(order, "filled")
+            order.fill_price = order.limit_price
+            order.intent = {
+                **order.intent,
+                "filled_notional_usd": order.notional_usd,
+                "venue_order_id": "reconciled-oid",
+            }
+            session.commit()
+        return order.status
+
+    def account_equity(self):
+        return 10_000.0
 
 
 def test_paper_run_requires_token_and_supports_approval_lifecycle():
@@ -40,6 +96,107 @@ def test_paper_run_requires_token_and_supports_approval_lifecycle():
             )
             assert repeated.status_code == 200
             assert repeated.json()["status"] == "filled"
+
+
+def test_hyperliquid_testnet_run_requires_operator_approval_and_uses_testnet_adapter():
+    venue = FakeTestnetVenue()
+    app = create_app(
+        Settings(
+            database_url="sqlite://",
+            operator_token="test-operator-token",
+            venue="hyperliquid",
+            network="testnet",
+        ),
+        testnet_venue=venue,
+    )
+    headers = {"Authorization": "Bearer test-operator-token"}
+
+    with TestClient(app) as client:
+        response = client.post("/api/runs", json={"symbol": "BTC"}, headers=headers)
+        assert response.status_code == 200, response.text
+        candidate = response.json()
+        assert candidate["status"] == "awaiting_approval"
+        assert candidate["intent"]["client_order_id"].startswith("0x")
+        assert candidate["intent"]["notional_usd"] == 15.0
+        assert candidate["intent"]["time_in_force"] == "IOC"
+        assert candidate["market"]["source"] == "hyperliquid-testnet"
+        assert client.get("/api/config").json()["mainnet_locked"] is True
+
+        approved = client.post(
+            f"/api/orders/{candidate['order_id']}/approve",
+            json={"reason": "Confirmed testnet run"},
+            headers=headers,
+        )
+
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["status"] == "filled"
+    assert approved.json()["network"] == "testnet"
+    assert approved.json()["filled_notional_usd"] == 15.0
+    assert venue.execution_calls == [candidate["order_id"]]
+
+
+def test_testnet_restart_reconciles_unknown_submission_without_resubmitting(tmp_path):
+    database_url = f"sqlite:///{tmp_path / 'testnet-reconciliation.db'}"
+    settings = Settings(
+        database_url=database_url,
+        operator_token="test-operator-token",
+        venue="hyperliquid",
+        network="testnet",
+    )
+    first_venue = FakeTestnetVenue(fail_submission=True)
+    headers = {"Authorization": "Bearer test-operator-token"}
+
+    with TestClient(create_app(settings, testnet_venue=first_venue)) as client:
+        run = client.post("/api/runs", json={"symbol": "BTC"}, headers=headers).json()
+        response = client.post(
+            f"/api/orders/{run['order_id']}/approve",
+            json={"reason": "Exercise reconciliation"},
+            headers=headers,
+        )
+        assert response.status_code == 502
+        assert response.json()["detail"] == "Test order submission outcome is unknown"
+
+    second_venue = FakeTestnetVenue(reconciliation_status="filled")
+    with TestClient(create_app(settings, testnet_venue=second_venue)) as client:
+        orders = client.get("/api/orders").json()
+        reconciled = next(order for order in orders if order["id"] == run["order_id"])
+
+    assert reconciled["status"] == "filled"
+    assert reconciled["venue_order_id"] == "reconciled-oid"
+    assert second_venue.execution_calls == []
+
+
+def test_testnet_kill_switch_cancels_pending_approval_and_blocks_new_intents():
+    venue = FakeTestnetVenue()
+    app = create_app(
+        Settings(
+            database_url="sqlite://",
+            operator_token="test-operator-token",
+            venue="hyperliquid",
+            network="testnet",
+        ),
+        testnet_venue=venue,
+    )
+    headers = {"Authorization": "Bearer test-operator-token"}
+
+    with TestClient(app) as client:
+        run = client.post("/api/runs", json={"symbol": "BTC"}, headers=headers).json()
+        response = client.post(
+            "/api/kill-switch",
+            json={"enabled": True},
+            headers=headers,
+        )
+        orders = client.get("/api/orders").json()
+        pending = next(order for order in orders if order["id"] == run["order_id"])
+        blocked_run = client.post("/api/runs", json={"symbol": "BTC"}, headers=headers).json()
+
+    assert response.status_code == 200
+    assert pending["status"] == "cancelled"
+    assert blocked_run["status"] == "rejected"
+    assert next(
+        check for check in blocked_run["gate"]["checks"] if check["name"] == "kill_switch"
+    )["passed"] is False
+    assert venue.execution_calls == []
 
 
 def test_chat_stages_analysis_for_explicit_confirmation():

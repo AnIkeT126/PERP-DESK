@@ -93,7 +93,8 @@ export default function Home() {
   }
 
   async function decideOrder(orderId: string, decision: "approve" | "reject") {
-    if (decision === "approve" && !window.confirm("Approve and execute this paper order?")) return;
+    const executionTarget = desk?.network === "testnet" ? "Hyperliquid testnet" : "paper";
+    if (decision === "approve" && !window.confirm(`Approve and execute this ${executionTarget} order?`)) return;
     setBusy(true);
     try {
       const result = await request<AnyRecord>(`/api/orders/${orderId}/${decision}`, token, {
@@ -114,8 +115,8 @@ export default function Home() {
   async function toggleKillSwitch() {
     const enabled = !Boolean(desk?.kill_switch);
     const confirmation = enabled
-      ? "Enable the kill switch and cancel all pending approvals?"
-      : "Disable the kill switch? New paper orders can then be proposed.";
+      ? "Enable the kill switch and cancel pending approvals and open testnet orders?"
+      : "Disable the kill switch? New orders can then be proposed.";
     if (!window.confirm(confirmation)) return;
     setBusy(true);
     try {
@@ -174,6 +175,8 @@ export default function Home() {
   }
 
   const pendingOrders = orders.filter((order) => order.status === "awaiting_approval");
+  const isTestnet = desk?.venue === "hyperliquid" && desk?.network === "testnet";
+  const equityUnavailable = isTestnet && desk?.equity_usd == null;
 
   return (
     <main className="shell">
@@ -190,7 +193,7 @@ export default function Home() {
         </nav>
         <div className="sidebar-bottom">
           <div className="connection"><span className={`pulse ${health ? "" : "offline"}`} />API {health ? "connected" : "disconnected"}</div>
-          <p>Paper execution only<br />Mainnet locked</p>
+        <p>{isTestnet ? "Hyperliquid testnet" : "Paper execution"}<br />Mainnet locked</p>
         </div>
       </aside>
 
@@ -201,7 +204,7 @@ export default function Home() {
             <label className="token-field">OPERATOR TOKEN
               <input aria-label="Operator token" type="password" placeholder="Enter token" value={token} onChange={(event) => setToken(event.target.value)} />
             </label>
-            <span className={`mode-badge ${desk?.kill_switch ? "danger" : ""}`}><i />{desk?.kill_switch ? "KILL SWITCH ON" : "PAPER MODE"}</span>
+            <span className={`mode-badge ${desk?.kill_switch ? "danger" : ""}`}><i />{desk?.kill_switch ? "KILL SWITCH ON" : isTestnet ? "TESTNET MODE" : "PAPER MODE"}</span>
           </div>
         </header>
 
@@ -210,21 +213,21 @@ export default function Home() {
         {tab === "desk" && (
           <>
             <div className="page-heading">
-              <div><p className="eyebrow">OVERVIEW / LIVE PAPER ENVIRONMENT</p><h1>Trading desk</h1><p className="subheading">Multi-agent perpetuals research, with a human in the execution loop.</p></div>
+              <div><p className="eyebrow">OVERVIEW / {isTestnet ? "HYPERLIQUID TESTNET" : "PAPER ENVIRONMENT"}</p><h1>Trading desk</h1><p className="subheading">Multi-agent perpetuals research, with a human in the execution loop.</p></div>
               <div className="heading-actions">
                 <button className={`button ${desk?.kill_switch ? "button-success" : "button-danger"}`} disabled={busy} onClick={() => void toggleKillSwitch()}>{desk?.kill_switch ? "Disable kill switch" : "Enable kill switch"}</button>
                 <button className="button button-primary" disabled={busy} onClick={() => void runAnalysis()}>{busy ? "Working..." : "Run analysis"}</button>
               </div>
             </div>
             <div className="metric-grid">
-              <Metric label="PAPER EQUITY" value={money(desk?.equity_usd)} detail="Starting balance · simulated" />
-              <Metric label="OPEN POSITIONS" value={String((desk?.positions as unknown[] | undefined)?.length ?? 0)} detail="Net paper positions" />
+              <Metric label={isTestnet ? "TESTNET EQUITY" : "PAPER EQUITY"} value={equityUnavailable ? "Unavailable" : money(desk?.equity_usd)} detail={isTestnet ? "Hyperliquid testnet account value" : "Starting balance · simulated"} />
+              <Metric label="OPEN POSITIONS" value={String((desk?.positions as unknown[] | undefined)?.length ?? 0)} detail={`Net ${isTestnet ? "testnet" : "paper"} positions`} />
               <Metric label="AWAITING APPROVAL" value={String(pendingOrders.length)} detail="Risk gate passed · review required" />
               <Metric label="MODEL SPEND" value={money(history?.total_model_cost_usd)} detail={`${(history?.runs as unknown[] | undefined)?.length ?? 0} recent runs`} />
             </div>
             <div className="content-grid">
               <section className="panel">
-                <div className="panel-heading"><div><h2>Positions</h2><p>Mark-to-market snapshot</p></div><span className="live-tag"><i />PAPER</span></div>
+                <div className="panel-heading"><div><h2>Positions</h2><p>Mark-to-market snapshot</p></div><span className="live-tag"><i />{isTestnet ? "TESTNET" : "PAPER"}</span></div>
                 <PositionTable positions={(desk?.positions as AnyRecord[] | undefined) ?? []} />
               </section>
               <section className="panel">
@@ -236,7 +239,7 @@ export default function Home() {
               <div className="panel-heading"><div><h2>Approval queue</h2><p>Each order is re-checked against the hard risk gate before execution.</p></div><span className="count-pill">{pendingOrders.length} PENDING</span></div>
               {pendingOrders.length ? <div className="table-scroll"><table><thead><tr><th>SYMBOL</th><th>SIDE</th><th>NOTIONAL</th><th>LEVERAGE</th><th>RISK CONTROLS</th><th>ACTIONS</th></tr></thead><tbody>
                 {pendingOrders.map((order) => <tr key={String(order.id)}><td className="strong">{String(order.symbol)}</td><td><span className={`side ${order.side === "buy" ? "positive" : "negative"}`}>{readable(order.side)}</span></td><td>{money(order.notional_usd)}</td><td>{String(order.leverage)}x</td><td>Stop {Number(order.stop_loss).toLocaleString()}</td><td className="actions"><button className="mini-button approve" disabled={busy} onClick={() => void decideOrder(String(order.id), "approve")}>Approve</button><button className="mini-button reject" disabled={busy} onClick={() => void decideOrder(String(order.id), "reject")}>Reject</button></td></tr>)}
-              </tbody></table></div> : <EmptyState title="Nothing awaiting approval" text="Run a research cycle to generate a risk-checked paper intent." />}
+              </tbody></table></div> : <EmptyState title="Nothing awaiting approval" text={`Run a research cycle to generate a risk-checked ${isTestnet ? "testnet" : "paper"} intent.`} />}
             </section>
             <RecentRuns runs={runs.slice(0, 5)} onSelect={(run) => { setSelectedRun(run); setTab("runs"); }} />
           </>
@@ -249,13 +252,13 @@ export default function Home() {
         </section>}
 
         {tab === "history" && <section className="page-section">
-          <div className="page-heading"><div><p className="eyebrow">APPEND-ONLY EVENTS / ORDER METRICS</p><h1>Audit history</h1><p className="subheading">Run records, risk decisions, operator actions, and paper fills.</p></div></div>
+          <div className="page-heading"><div><p className="eyebrow">APPEND-ONLY EVENTS / ORDER METRICS</p><h1>Audit history</h1><p className="subheading">Run records, risk decisions, operator actions, and venue fills.</p></div></div>
           <div className="metric-grid compact"><Metric label="FILL LATENCY P50" value={`${Number((history?.order_latency_ms as AnyRecord | undefined)?.p50 ?? 0).toFixed(1)} ms`} detail="Paper fills" /><Metric label="FILL LATENCY P95" value={`${Number((history?.order_latency_ms as AnyRecord | undefined)?.p95 ?? 0).toFixed(1)} ms`} detail={`${(history?.order_latency_ms as AnyRecord | undefined)?.samples ?? 0} samples`} /><Metric label="MODEL SPEND" value={money(history?.total_model_cost_usd)} detail="Recent 50 analysis runs" /><Metric label="AUDIT EVENTS" value={String((history?.audit as unknown[] | undefined)?.length ?? 0)} detail="Latest 100 events" /></div>
           <section className="panel"><div className="panel-heading"><div><h2>Event log</h2><p>Newest events first</p></div></div><AuditTable audit={(history?.audit as AnyRecord[] | undefined) ?? []} /></section>
         </section>}
 
         {tab === "copilot" && <section className="page-section copilot-page">
-          <div className="page-heading"><div><p className="eyebrow">GROUNDED DESK TOOLS / CONFIRMATION REQUIRED</p><h1>Desk copilot</h1><p className="subheading">Ask about saved runs or current paper exposure. Proposed actions never execute without confirmation.</p></div></div>
+          <div className="page-heading"><div><p className="eyebrow">GROUNDED DESK TOOLS / CONFIRMATION REQUIRED</p><h1>Desk copilot</h1><p className="subheading">Ask about saved runs or current desk exposure. Proposed actions never execute without confirmation.</p></div></div>
           <section className="panel copilot-panel">
             <div className="copilot-welcome"><span className="copilot-icon">AI</span><div><h2>Trading desk assistant</h2><p>Answers are grounded in local desk state and stored analysis runs.</p></div></div>
             <div className="suggestions"><button onClick={() => setChatText("Summarize current exposure and funding")}>Current exposure</button><button onClick={() => setChatText("Explain the latest run")}>Explain latest run</button><button onClick={() => setChatText(`Run analysis for ${symbol}`)}>Analyze {symbol}</button></div>
@@ -279,7 +282,7 @@ function EmptyState({ title, text }: { title: string; text: string }) {
 }
 
 function PositionTable({ positions }: { positions: AnyRecord[] }) {
-  if (!positions.length) return <EmptyState title="No open positions" text="Approved paper fills will appear here." />;
+  if (!positions.length) return <EmptyState title="No open positions" text="Approved fills will appear here." />;
   return <div className="table-scroll"><table><thead><tr><th>MARKET</th><th>QUANTITY</th><th>MARK</th><th>UNREALIZED P&L</th></tr></thead><tbody>{positions.map((position) => <tr key={String(position.symbol)}><td className="strong">{String(position.symbol)}-PERP</td><td>{Number(position.quantity).toFixed(5)}</td><td>{money(position.mark_price)}</td><td className={Number(position.unrealized_pnl) >= 0 ? "positive" : "negative"}>{money(position.unrealized_pnl)}</td></tr>)}</tbody></table></div>;
 }
 

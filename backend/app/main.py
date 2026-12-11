@@ -24,13 +24,29 @@ from app.model_gateway import generate_copilot_answer
 from app.risk import evaluate_risk
 from app.schemas import ChatRequest, DecisionRequest, KillSwitchRequest, RunRequest
 from app.settings import Settings
-from app.venue import PaperVenue, transition_order
+from app.venue import (
+    HyperliquidTestnetVenue,
+    PaperVenue,
+    TESTNET_ORDER_NOTIONAL_CAP,
+    VenueExecutionError,
+    order_filled_notional,
+    transition_order,
+)
 
 
-def create_app(settings: Settings | None = None, database_url: str | None = None):
+def create_app(
+    settings: Settings | None = None,
+    database_url: str | None = None,
+    testnet_venue: HyperliquidTestnetVenue | None = None,
+):
     active_settings = settings or Settings.from_env()
     engine = build_engine(database_url or active_settings.database_url)
     session_factory = build_session_factory(engine)
+    if testnet_venue is None and active_settings.venue == "hyperliquid" and active_settings.network == "testnet":
+        testnet_venue = HyperliquidTestnetVenue(
+            active_settings.hyperliquid_testnet_private_key,
+            active_settings.hyperliquid_testnet_account_address,
+        )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -40,6 +56,15 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
             if session.get(DeskSetting, "kill_switch") is None:
                 session.add(DeskSetting(key="kill_switch", value="false"))
                 session.commit()
+            if app.state.testnet_venue is not None:
+                pending_reconciliation = list(session.scalars(
+                    select(TradeOrder).where(
+                        TradeOrder.network == "testnet",
+                        TradeOrder.status.in_(("submitted", "acknowledged", "partially_filled")),
+                    )
+                ))
+                for order in pending_reconciliation:
+                    app.state.testnet_venue.reconcile_order(session, order)
         yield
         engine.dispose()
 
@@ -47,6 +72,7 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
     app.state.settings = active_settings
     app.state.session_factory = session_factory
     app.state.paper_venue = PaperVenue()
+    app.state.testnet_venue = testnet_venue
     app.add_middleware(
         CORSMiddleware,
         allow_origins=active_settings.allowed_origins,
@@ -81,6 +107,25 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
             created_at=db_time(utc_now()),
         ))
 
+    def current_market_snapshot(session, symbol):
+        snapshot = read_market_snapshot(session, symbol, utc_now())
+        if snapshot is None:
+            return None
+        if active_settings.venue == "hyperliquid" and active_settings.network == "testnet":
+            venue = app.state.testnet_venue
+            if venue is None:
+                raise HTTPException(status_code=503, detail="Testnet market adapter is unavailable")
+            historical = snapshot
+            snapshot = {
+                **historical,
+                **venue.market_snapshot(symbol),
+                "as_of": historical["as_of"],
+                "candles": historical["candles"],
+                "funding_history": historical["funding_history"],
+                "news": historical["news"],
+            }
+        return snapshot
+
     def order_to_dict(order: TradeOrder):
         return {
             "id": order.id,
@@ -97,6 +142,8 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
             "take_profit": order.take_profit,
             "reduce_only": order.reduce_only,
             "fill_price": order.fill_price,
+            "filled_notional_usd": order_filled_notional(order),
+            "venue_order_id": order.intent.get("venue_order_id"),
             "latency_ms": order.latency_ms,
             "intent": order.intent,
             "created_at": order.created_at.isoformat() + "Z",
@@ -119,7 +166,10 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
             "network": active_settings.network,
             "model_profile": active_settings.model_profile,
             "trading_mode": "approval",
-            "mainnet_locked": active_settings.network == "mainnet",
+            "mainnet_locked": True,
+            "testnet_order_cap_usd": (
+                TESTNET_ORDER_NOTIONAL_CAP if active_settings.network == "testnet" else None
+            ),
             "symbols": ["BTC", "ETH", "SOL"],
         }
 
@@ -132,7 +182,17 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
         symbol = symbol.upper()
         if symbol not in {"BTC", "ETH", "SOL"}:
             raise HTTPException(status_code=422, detail="Symbol must be BTC, ETH, or SOL")
-        snapshot = read_market_snapshot(session, symbol, _parse_as_of_or_422(as_of))
+        if (
+            as_of is None
+            and active_settings.venue == "hyperliquid"
+            and active_settings.network == "testnet"
+        ):
+            try:
+                snapshot = current_market_snapshot(session, symbol)
+            except VenueExecutionError as error:
+                raise HTTPException(status_code=503, detail=str(error)) from error
+        else:
+            snapshot = read_market_snapshot(session, symbol, _parse_as_of_or_422(as_of))
         if snapshot is None:
             raise HTTPException(status_code=404, detail="No market data available")
         return snapshot
@@ -177,7 +237,13 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
     @app.post("/api/runs", dependencies=[Depends(require_operator)])
     def create_run(body: RunRequest, session: Session = Depends(get_session)):
         try:
-            return run_analysis(session, body.symbol, body.as_of, active_settings)
+            return run_analysis(
+                session,
+                body.symbol,
+                body.as_of,
+                active_settings,
+                venue=app.state.testnet_venue,
+            )
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
         except RuntimeError as error:
@@ -212,9 +278,25 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
             raise HTTPException(status_code=404, detail="Order not found")
         if order.status == "filled":
             return order_to_dict(order)
+        if (
+            active_settings.network == "testnet"
+            and order.network == "testnet"
+            and order.status in {"submitted", "acknowledged", "partially_filled"}
+        ):
+            try:
+                app.state.testnet_venue.reconcile_order(session, order)
+            except VenueExecutionError as error:
+                raise HTTPException(status_code=502, detail=str(error)) from error
+            return order_to_dict(order)
         if order.status != "awaiting_approval":
             raise HTTPException(status_code=409, detail=f"Order is {order.status}, not awaiting approval")
-        snapshot = read_market_snapshot(session, order.symbol, utc_now())
+        if active_settings.network == "testnet":
+            try:
+                snapshot = current_market_snapshot(session, order.symbol)
+            except VenueExecutionError as error:
+                raise HTTPException(status_code=503, detail=str(error)) from error
+        else:
+            snapshot = read_market_snapshot(session, order.symbol, utc_now())
         if snapshot is None:
             raise HTTPException(status_code=503, detail="Market data unavailable")
         intent = order.intent
@@ -224,7 +306,11 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
         }
         from app.schemas import OrderIntent
 
-        symbol_exposure, total_exposure = _current_exposure(session, order.symbol)
+        symbol_exposure, total_exposure = _current_exposure(
+            session,
+            order.symbol,
+            active_settings.network,
+        )
         kill_switch = _kill_switch_enabled(session)
         verdict = evaluate_risk(
             OrderIntent.model_validate(current_intent),
@@ -241,11 +327,19 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
             raise HTTPException(status_code=409, detail={"message": "Risk gate rejected approval", "gate": verdict})
         if body.reason:
             append_audit(session, "operator_approved", {"reason": body.reason}, order.run_id, order.id)
-        try:
-            filled = app.state.paper_venue.execute(session, order, snapshot["mark_price"])
-        except ValueError as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
-        return order_to_dict(filled)
+        if active_settings.venue == "paper" and active_settings.network == "paper":
+            try:
+                result = app.state.paper_venue.execute(session, order, snapshot["mark_price"])
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
+        elif active_settings.venue == "hyperliquid" and active_settings.network == "testnet":
+            try:
+                result = app.state.testnet_venue.execute(session, order, snapshot)
+            except VenueExecutionError as error:
+                raise HTTPException(status_code=502, detail=str(error)) from error
+        else:
+            raise HTTPException(status_code=423, detail="This execution target is locked")
+        return order_to_dict(result)
 
     @app.post("/api/orders/{order_id}/reject", dependencies=[Depends(require_operator)])
     def reject_order(order_id: str, body: DecisionRequest, session: Session = Depends(get_session)):
@@ -278,6 +372,7 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
         else:
             setting.value = str(body.enabled).lower()
         cancelled_count = 0
+        cancellation_failures = []
         if body.enabled:
             pending = list(session.scalars(
                 select(TradeOrder).where(TradeOrder.status == "awaiting_approval")
@@ -286,22 +381,59 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
                 transition_order(order, "cancelled")
                 append_audit(session, "kill_switch_cancelled_order", {}, order.run_id, order.id)
             cancelled_count = len(pending)
+            if active_settings.network == "testnet" and app.state.testnet_venue is not None:
+                live_orders = list(session.scalars(
+                    select(TradeOrder).where(
+                        TradeOrder.network == "testnet",
+                        TradeOrder.status.in_(("submitted", "acknowledged", "partially_filled")),
+                    )
+                ))
+                for order in live_orders:
+                    try:
+                        status = app.state.testnet_venue.cancel_order(session, order)
+                        if status not in {"cancelled", "filled", "rejected"}:
+                            raise VenueExecutionError(
+                                f"Order cancellation is unconfirmed ({status})"
+                            )
+                    except VenueExecutionError as error:
+                        cancellation_failures.append(order.id)
+                        append_audit(
+                            session,
+                            "testnet_kill_switch_cancel_failed",
+                            {"message": str(error)},
+                            order.run_id,
+                            order.id,
+                        )
         append_audit(session, "kill_switch_changed", {"enabled": body.enabled})
         session.commit()
+        if cancellation_failures:
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "message": "Kill switch is enabled, but some testnet orders could not be confirmed cancelled",
+                    "order_ids": cancellation_failures,
+                },
+            )
         return {"enabled": body.enabled, "cancelled_pending_orders": cancelled_count}
 
     @app.get("/api/desk")
     def desk_state(session: Session = Depends(get_session)):
-        orders = list(session.scalars(select(TradeOrder).where(TradeOrder.status == "filled")))
+        orders = list(session.scalars(select(TradeOrder).where(
+            TradeOrder.network == active_settings.network,
+            TradeOrder.status.in_(("filled", "partially_filled", "cancelled")),
+        )))
         positions = {}
         for order in orders:
+            filled_notional = order_filled_notional(order)
+            if filled_notional <= 0:
+                continue
             position = positions.setdefault(order.symbol, {"symbol": order.symbol, "quantity": 0.0, "entry_notional": 0.0})
             sign = 1 if order.side == "buy" else -1
-            quantity = order.notional_usd / (order.fill_price or order.limit_price)
+            quantity = filled_notional / (order.fill_price or order.limit_price)
             position["quantity"] += sign * quantity
-            position["entry_notional"] += order.notional_usd
+            position["entry_notional"] += filled_notional
         for symbol, position in positions.items():
-            snapshot = read_market_snapshot(session, symbol, utc_now())
+            snapshot = current_market_snapshot(session, symbol)
             mark = snapshot["mark_price"] if snapshot else 0
             position["mark_price"] = mark
             position["unrealized_pnl"] = (
@@ -309,18 +441,33 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
                 - position["entry_notional"] * (1 if position["quantity"] >= 0 else -1)
             )
             position["funding_paid"] = 0.0
+        if active_settings.network == "paper":
+            equity = 10_000.0
+        elif active_settings.network == "testnet" and app.state.testnet_venue is not None:
+            try:
+                equity = app.state.testnet_venue.account_equity()
+            except VenueExecutionError as error:
+                raise HTTPException(status_code=503, detail=str(error)) from error
+        else:
+            equity = None
         return {
             "network": active_settings.network,
             "venue": active_settings.venue,
             "model_profile": active_settings.model_profile,
             "kill_switch": _kill_switch_enabled(session),
-            "equity_usd": 10_000.0,
+            "equity_usd": equity,
             "positions": [p for p in positions.values() if abs(p["quantity"]) > 1e-10],
             "open_orders": [order_to_dict(order) for order in session.scalars(
-                select(TradeOrder).where(TradeOrder.status == "awaiting_approval")
+                select(TradeOrder).where(
+                    TradeOrder.network == active_settings.network,
+                    TradeOrder.status.in_(("awaiting_approval", "submitted", "acknowledged", "partially_filled")),
+                )
             )],
             "recent_fills": [order_to_dict(order) for order in session.scalars(
-                select(TradeOrder).where(TradeOrder.status == "filled").order_by(desc(TradeOrder.updated_at)).limit(20)
+                select(TradeOrder).where(
+                    TradeOrder.network == active_settings.network,
+                    TradeOrder.status.in_(("filled", "partially_filled", "cancelled")),
+                ).order_by(desc(TradeOrder.updated_at)).limit(20)
             )],
         }
 
@@ -328,7 +475,9 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
     def history(session: Session = Depends(get_session)):
         runs = list(session.scalars(select(TradingRun).order_by(desc(TradingRun.created_at)).limit(50)))
         audit = list(session.scalars(select(AuditEvent).order_by(desc(AuditEvent.created_at)).limit(100)))
-        orders = list(session.scalars(select(TradeOrder).where(TradeOrder.status == "filled")))
+        orders = list(session.scalars(select(TradeOrder).where(
+            TradeOrder.status.in_(("filled", "partially_filled", "cancelled")),
+        )))
         latencies = sorted(order.latency_ms for order in orders if order.latency_ms is not None)
         return {
             "runs": [{"id": run.id, "symbol": run.symbol, "status": run.status, "created_at": run.created_at.isoformat() + "Z"} for run in runs],
@@ -388,7 +537,7 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
                 symbol for symbol in ("BTC", "ETH", "SOL") if symbol.lower() in question
             ] or ["BTC", "ETH", "SOL"]
             snapshots = [
-                read_market_snapshot(session, symbol, utc_now())
+                current_market_snapshot(session, symbol)
                 for symbol in requested_symbols
             ]
             available = [snapshot for snapshot in snapshots if snapshot is not None]
@@ -410,7 +559,7 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
                 None,
             )
             if symbol:
-                snapshot = read_market_snapshot(session, symbol, utc_now())
+                snapshot = current_market_snapshot(session, symbol)
                 if snapshot:
                     return respond({
                         "answer": (
@@ -422,7 +571,10 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
         if "exposure" in question or "position" in question:
             desk = desk_state(session)
             return respond({
-                "answer": f"Paper desk currently has {len(desk['positions'])} open positions. Funding paid is simulated as zero in this build.",
+                "answer": (
+                    f"{active_settings.network.title()} desk currently has "
+                    f"{len(desk['positions'])} open positions. Funding paid is not settled by this build."
+                ),
                 "sources": [{"type": "desk", "path": "/api/desk"}],
             })
         if "history" in question or "latest run" in question or "explain" in question:
@@ -449,7 +601,7 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
             while True:
                 with session_factory() as session:
                     snapshots = {
-                        symbol: read_market_snapshot(session, symbol, utc_now())
+                        symbol: current_market_snapshot(session, symbol)
                         for symbol in ("BTC", "ETH", "SOL")
                     }
                 await websocket.send_text(json.dumps({
@@ -479,10 +631,13 @@ def _parse_as_of_or_422(value):
         ) from error
 
 
-def _current_exposure(session, symbol):
-    orders = list(session.scalars(select(TradeOrder).where(TradeOrder.status == "filled")))
-    symbol_exposure = sum(order.notional_usd for order in orders if order.symbol == symbol)
-    total_exposure = sum(order.notional_usd for order in orders)
+def _current_exposure(session, symbol, network="paper"):
+    orders = list(session.scalars(select(TradeOrder).where(
+        TradeOrder.network == network,
+        TradeOrder.status.in_(("filled", "partially_filled", "cancelled")),
+    )))
+    symbol_exposure = sum(order_filled_notional(order) for order in orders if order.symbol == symbol)
+    total_exposure = sum(order_filled_notional(order) for order in orders)
     return symbol_exposure, total_exposure
 
 
