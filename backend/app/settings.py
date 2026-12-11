@@ -23,7 +23,7 @@ class Settings:
     price_band_pct: float = 0.05
     max_market_data_age_seconds: int = 7200
     ollama_base_url: str = "http://127.0.0.1:11434"
-    ollama_model: str = "qwen2.5:0.5b"
+    ollama_model: str = "qwen2.5:3b"
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
     openai_input_cost_per_million: float = 0.15

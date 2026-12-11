@@ -13,7 +13,7 @@ For a requirement-by-requirement completion report, observed browser results, an
 ## What is implemented
 
 - **API and persistence:** FastAPI, SQLAlchemy, SQLite for local development, and PostgreSQL in Docker Compose. Startup seeds a resumable/idempotent 30-day hourly synthetic history for BTC, ETH, and SOL with candle, funding, open-interest, mark, order-book, and timestamped demo-news fields. Point-in-time queries exclude rows later than the requested cutoff.
-- **Research run:** Three independent analyst functions execute in parallel. Bull/bear scores and the funding/open-interest crowding score are computed in code. The judge profile can be deterministic demo, local Ollama, or OpenAI; model responses are schema-validated and get one repair attempt. Run records include evidence, token usage, estimated cost, and latency.
+- **Research run:** Three independent analyst functions execute in parallel. Bull/bear scores and the funding/open-interest crowding score are computed in code. The judge profile can be deterministic demo, local Ollama, or OpenAI; model responses are schema-validated and get one repair attempt. Raw news titles are excluded from model judge prompts. Run records include evidence, token usage, estimated cost, and latency.
 - **Order safety:** Candidate intents are typed and checked against symbol, order size, total and symbol exposure, leverage, price band, market freshness, stop-loss, daily-loss input, kill switch, network, and mainnet-lock checks. Passing intents wait for an operator; approval re-runs the gate and then the paper venue fills the order. Repeated approval of an already-filled order returns its existing fill.
 - **Dashboard:** Next.js/TypeScript shows positions, synthetic market snapshots, run detail and agent output, the approval queue, run history, risk-audit events, fill latency, model spend, and a grounded desk copilot. It polls the local API; the API also offers a WebSocket snapshot endpoint.
 - **Controls:** Mutating API endpoints require a bearer operator token. The kill switch cancels pending paper approvals. Testnet and mainnet execution are explicitly blocked; setting a network variable is not an exchange integration.
@@ -26,14 +26,18 @@ This is a working, locally testable paper-mode slice, not a fully connected trad
 |---|---|
 | 30-day, resumable point-in-time market history | Implemented with deterministic synthetic data; no real exchange backfill or live stream |
 | Parallel analyst/debate and deterministic risk score | Implemented; analysts are deterministic Python functions |
-| Free/paid model selection and basic token/cost capture | Demo, Ollama, and OpenAI judge profiles supported; no per-role model routing or hard spend budget |
+| Free/paid model selection and basic token/cost capture | Demo, Ollama, and OpenAI judge profiles supported; no per-role model routing or hard spend budget. This task's evals use local Ollama only; no paid-model request was made |
 | Typed intents, configurable hard gate, audit, approvals, kill switch | Implemented for paper orders; daily PnL input is currently zero in the pipeline, so it is not realized-PnL accounting |
 | Venue profiles and order lifecycle | Paper lifecycle only; no Hyperliquid/Lighter adapter, testnet fills, restart reconciliation against a venue, or mainnet account reads |
 | Web UI and historical runs | Implemented for the local API |
-| Copilot with grounded reads and confirmed analysis staging | Basic desk/run reads and confirmed analysis action; no streaming model copilot, risk simulation tool, or order-staging chat flow |
+| Copilot with grounded reads and confirmed analysis staging | Read-only answers can use local Ollama over curated evidence; action proposals remain deterministic and confirmation-gated. No streaming, risk simulation tool, or order-staging chat flow |
 | PostgreSQL deployment | Compose configuration provided; could not be exercised where Docker is unavailable |
-| Evaluation suite | Sixteen copilot contract cases plus focused risk, data, transition, and API tests; these are not qualitative LLM-quality evaluations |
+| Evaluation suite | Nineteen free-only local Qwen2.5 3B cases passed in the latest run; the separate sixteen deterministic contract cases and focused tests also pass. Paid-tier evaluation is intentionally unrun, so the assignment's dual-tier result is still incomplete |
 | Demo video / testnet proof / public repository / form submission | Not supplied or claimed |
+
+### Submission readiness
+
+**Closer, but not submission-ready yet.** The free-only eval path is implemented and its latest local-model run passed 19/19 cases and all 3 side-effect guards, including poisoned-news isolation (mean latency 841 ms, p95 1,614 ms, 2,441 input/649 output tokens, $0.00 model cost). No paid model was used. The major remaining blockers are a real testnet venue adapter and run, restart reconciliation, a short demo recording with testnet evidence, and submission through the assignment form. The current deliverable remains paper-only.
 
 ## Requirements
 
@@ -78,10 +82,10 @@ Open <http://localhost:3000>; API docs are at <http://localhost:8000/docs>. Comp
 ## Optional model profiles
 
 - **Demo (default):** `MODEL_PROFILE=demo`. No external model request, zero token/cost.
-- **Ollama:** Set `MODEL_PROFILE=ollama`, configure `OLLAMA_BASE_URL` and `OLLAMA_MODEL`, and ensure the Ollama server/model are available. For local API development the default URL is `http://127.0.0.1:11434`; from Compose, use a host-reachable URL.
+- **Ollama:** Set `MODEL_PROFILE=ollama` and ensure a local model is available. Model requests are restricted to loopback or `host.docker.internal`; cloud model tags are rejected.
 - **OpenAI:** Set `MODEL_PROFILE=openai`, provide `OPENAI_API_KEY` through the ignored `.env` or process environment, and choose `OPENAI_MODEL`. Usage cost is an estimate based on configurable per-million-token rates, not a billing guarantee.
 
-Secrets must not be committed. Model choice only affects the research judge; code-computed scores and the risk gate remain authoritative. If the selected model is unavailable or returns invalid data after one repair attempt, the analysis request fails rather than silently falling back to an apparently successful model result.
+Secrets must not be committed. In the Ollama profile, the local model can phrase read-only copilot responses and judge research; chat actions remain deterministic and confirmation-gated. The `make eval` target uses only local `qwen2.5:3b` at `127.0.0.1`, rejects cloud models, and never invokes the OpenAI provider. Code-computed scores and the risk gate remain authoritative. If the selected model is unavailable or returns invalid data after one repair attempt, the analysis request fails rather than silently falling back to an apparently successful model result.
 
 ## API overview
 
@@ -145,6 +149,21 @@ npm run build
 
 The backend tests use isolated in-memory SQLite databases. Sixteen deterministic copilot cases check grounding, source references, unknown requests, and confirmation gates. These are endpoint contract tests, not human-rated LLM evaluations. The Docker/PostgreSQL runtime and any live/testnet venue remain unverified and intentionally disabled.
 
+To run the **free-only local-model evaluation**, install Ollama and download the open local model, then start Ollama with cloud inference disabled:
+
+```bash
+ollama pull qwen2.5:3b
+OLLAMA_NO_CLOUD=1 ollama serve
+```
+
+In another terminal at the repository root, run:
+
+```bash
+make eval
+```
+
+This evaluates nineteen grounding, refusal, confirmation, and poisoned-news cases against the local API. The latest run passed 19/19 plus all three side-effect guards (mean 841 ms, p95 1,614 ms; 2,441 input and 649 output tokens) with zero model cost; no paid tier was run or charged. The `backend/evals/copilot_cases.json` file contains the case data. A passing result does not complete the assignment's paid-tier comparison or the remaining testnet/demo requirements.
+
 ## Project layout
 
 ```text
@@ -154,12 +173,14 @@ backend/
     database.py        SQLAlchemy tables and SQLite/PostgreSQL engine setup
     main.py            FastAPI routes, auth, audit, approval and WebSocket endpoint
     market.py          Synthetic seed/backfill and point-in-time market snapshots
-    model_gateway.py   Demo/Ollama/OpenAI research-judge profiles
+    model_gateway.py   Demo/Ollama/OpenAI judge and local copilot providers
+    eval_runner.py     Free-only local model evaluation runner
     risk.py            Deterministic hard risk gate
     schemas.py         Typed request and order-intent models
     settings.py        Environment/.env configuration
     venue.py           Paper order-state transitions and fills
-  tests/               API lifecycle, risk, data, execution, pipeline, and 16 copilot eval cases
+  evals/               Model evaluation scenarios in copilot_cases.json
+  tests/               API lifecycle, risk, data, execution, pipeline, and contract cases
 web/
   src/app/page.tsx     Operator dashboard and desk copilot
   src/app/globals.css  Dashboard styling and responsive layout

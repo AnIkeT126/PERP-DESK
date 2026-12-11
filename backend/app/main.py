@@ -20,6 +20,7 @@ from app.database import (
     build_session_factory,
 )
 from app.market import db_time, parse_as_of, read_market_snapshot, seed_demo_data, utc_now
+from app.model_gateway import generate_copilot_answer
 from app.risk import evaluate_risk
 from app.schemas import ChatRequest, DecisionRequest, KillSwitchRequest, RunRequest
 from app.settings import Settings
@@ -342,22 +343,46 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
 
     @app.post("/api/chat", dependencies=[Depends(require_operator)])
     def chat(body: ChatRequest, session: Session = Depends(get_session)):
-        question = body.message.strip().lower()
+        model_question = body.message.strip()
+        question = model_question.lower()
+
+        def respond(payload):
+            if active_settings.model_profile == "ollama" and "action" not in payload:
+                try:
+                    outcome = generate_copilot_answer(
+                        active_settings,
+                        model_question,
+                        payload["answer"],
+                    )
+                except RuntimeError as error:
+                    raise HTTPException(
+                        status_code=503,
+                        detail=f"Local Ollama copilot unavailable: {error}",
+                    ) from error
+                payload["answer"] = outcome.answer
+                payload["model_usage"] = {
+                    "profile": "ollama",
+                    "input_tokens": outcome.input_tokens,
+                    "output_tokens": outcome.output_tokens,
+                    "cost_usd": 0.0,
+                }
+            return payload
+
         if "kill switch" in question:
-            return {
+            return respond({
                 "answer": "I can prepare a kill-switch action, but it is not executed from chat. Use the operator kill-switch control to confirm it.",
                 "action": {"type": "kill_switch", "requires_confirmation": True},
                 "sources": [{"type": "api", "path": "/api/kill-switch"}],
-            }
+            })
         if "run analysis" in question or "analyze " in question or "analyse " in question:
             symbol = next((name for name in ("BTC", "ETH", "SOL") if name.lower() in question), None)
             if not symbol:
-                return {"answer": "Specify BTC, ETH, or SOL for an analysis run.", "sources": []}
-            return {
+                return respond({"answer": "Specify BTC, ETH, or SOL for an analysis run.", "sources": []})
+            return respond({
                 "answer": f"I can start a {symbol} analysis. Confirm to create a run for operator review.",
                 "action": {"type": "analysis_run", "symbol": symbol, "requires_confirmation": True},
                 "sources": [{"type": "api", "path": "/api/runs"}],
-            }
+            })
         if "funding" in question:
             requested_symbols = [
                 symbol for symbol in ("BTC", "ETH", "SOL") if symbol.lower() in question
@@ -372,13 +397,13 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
                 f"at {item['data_timestamp']} ({item['source']})"
                 for item in available
             ) or "No timestamped funding data is available."
-            return {
+            return respond({
                 "answer": answer,
                 "sources": [
                     {"type": "market", "path": f"/api/market/{item['symbol']}"}
                     for item in available
                 ],
-            }
+            })
         if "price" in question or "mark" in question:
             symbol = next(
                 (name for name in ("BTC", "ETH", "SOL") if name.lower() in question),
@@ -387,35 +412,35 @@ def create_app(settings: Settings | None = None, database_url: str | None = None
             if symbol:
                 snapshot = read_market_snapshot(session, symbol, utc_now())
                 if snapshot:
-                    return {
+                    return respond({
                         "answer": (
                             f"{symbol} mark is {snapshot['mark_price']:.2f} at "
                             f"{snapshot['data_timestamp']} ({snapshot['source']})."
                         ),
                         "sources": [{"type": "market", "path": f"/api/market/{symbol}"}],
-                    }
+                    })
         if "exposure" in question or "position" in question:
             desk = desk_state(session)
-            return {
+            return respond({
                 "answer": f"Paper desk currently has {len(desk['positions'])} open positions. Funding paid is simulated as zero in this build.",
                 "sources": [{"type": "desk", "path": "/api/desk"}],
-            }
+            })
         if "history" in question or "latest run" in question or "explain" in question:
             run = session.scalar(select(TradingRun).order_by(desc(TradingRun.created_at)).limit(1))
             if run is None:
-                return {"answer": "There are no stored analysis runs yet.", "sources": []}
-            return {
+                return respond({"answer": "There are no stored analysis runs yet.", "sources": []})
+            return respond({
                 "answer": (
                     f"Latest stored run {run.id[:8]} analyzed {run.symbol} with status "
                     f"{run.status} and computed crowding score {run.score:.3f}. "
                     "The stored result contains the timestamped analyst evidence and risk gate."
                 ),
                 "sources": [{"type": "run", "id": run.id}],
-            }
-        return {
+            })
+        return respond({
             "answer": "I can read current desk exposure, explain a stored run, or run analysis for BTC, ETH, or SOL. Unsupported claims are not inferred.",
             "sources": [{"type": "api", "path": "/api/desk"}],
-        }
+        })
 
     @app.websocket("/api/stream")
     async def stream_market(websocket: WebSocket):
