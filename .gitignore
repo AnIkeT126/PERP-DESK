@@ -1,0 +1,11 @@
+.env
+.venv/
+node_modules/
+.next/
+dist/
+coverage/
+__pycache__/
+*.py[cod]
+backend/data/
+backend/*.db
+*.log

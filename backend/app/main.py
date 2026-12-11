@@ -1,0 +1,470 @@
+import asyncio
+import json
+import secrets
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import desc, select
+from sqlalchemy.orm import Session
+
+from app.agents import run_analysis
+from app.database import (
+    AuditEvent,
+    Base,
+    Candle,
+    DeskSetting,
+    TradeOrder,
+    TradingRun,
+    build_engine,
+    build_session_factory,
+)
+from app.market import db_time, parse_as_of, read_market_snapshot, seed_demo_data, utc_now
+from app.risk import evaluate_risk
+from app.schemas import ChatRequest, DecisionRequest, KillSwitchRequest, RunRequest
+from app.settings import Settings
+from app.venue import PaperVenue, transition_order
+
+
+def create_app(settings: Settings | None = None, database_url: str | None = None):
+    active_settings = settings or Settings.from_env()
+    engine = build_engine(database_url or active_settings.database_url)
+    session_factory = build_session_factory(engine)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        Base.metadata.create_all(engine)
+        with session_factory() as session:
+            seed_demo_data(session)
+            if session.get(DeskSetting, "kill_switch") is None:
+                session.add(DeskSetting(key="kill_switch", value="false"))
+                session.commit()
+        yield
+        engine.dispose()
+
+    app = FastAPI(title="Perp DEX Trading Desk", version="0.1.0", lifespan=lifespan)
+    app.state.settings = active_settings
+    app.state.session_factory = session_factory
+    app.state.paper_venue = PaperVenue()
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=active_settings.allowed_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+
+    def get_session(request: Request):
+        session = request.app.state.session_factory()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    def require_operator(
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ):
+        expected = request.app.state.settings.operator_token
+        provided = authorization.removeprefix("Bearer ").strip() if authorization else ""
+        if not expected or not secrets.compare_digest(provided, expected):
+            raise HTTPException(status_code=401, detail="Operator token required")
+
+    def append_audit(session, event_type, detail, run_id=None, order_id=None):
+        session.add(AuditEvent(
+            event_type=event_type,
+            run_id=run_id,
+            order_id=order_id,
+            network=active_settings.network,
+            detail=detail,
+            created_at=db_time(utc_now()),
+        ))
+
+    def order_to_dict(order: TradeOrder):
+        return {
+            "id": order.id,
+            "client_order_id": order.client_order_id,
+            "run_id": order.run_id,
+            "network": order.network,
+            "symbol": order.symbol,
+            "side": order.side,
+            "status": order.status,
+            "notional_usd": order.notional_usd,
+            "leverage": order.leverage,
+            "limit_price": order.limit_price,
+            "stop_loss": order.stop_loss,
+            "take_profit": order.take_profit,
+            "reduce_only": order.reduce_only,
+            "fill_price": order.fill_price,
+            "latency_ms": order.latency_ms,
+            "intent": order.intent,
+            "created_at": order.created_at.isoformat() + "Z",
+        }
+
+    @app.get("/api/health")
+    def health():
+        return {
+            "status": "ok",
+            "service": "perp-dex-trading-desk",
+            "venue": active_settings.venue,
+            "network": active_settings.network,
+            "model_profile": active_settings.model_profile,
+        }
+
+    @app.get("/api/config")
+    def get_config():
+        return {
+            "venue": active_settings.venue,
+            "network": active_settings.network,
+            "model_profile": active_settings.model_profile,
+            "trading_mode": "approval",
+            "mainnet_locked": active_settings.network == "mainnet",
+            "symbols": ["BTC", "ETH", "SOL"],
+        }
+
+    @app.get("/api/market/{symbol}")
+    def market_data(
+        symbol: str,
+        as_of: str | None = None,
+        session: Session = Depends(get_session),
+    ):
+        symbol = symbol.upper()
+        if symbol not in {"BTC", "ETH", "SOL"}:
+            raise HTTPException(status_code=422, detail="Symbol must be BTC, ETH, or SOL")
+        snapshot = read_market_snapshot(session, symbol, _parse_as_of_or_422(as_of))
+        if snapshot is None:
+            raise HTTPException(status_code=404, detail="No market data available")
+        return snapshot
+
+    @app.get("/api/market/{symbol}/candles")
+    def candle_history(
+        symbol: str,
+        as_of: str | None = None,
+        limit: int = 720,
+        session: Session = Depends(get_session),
+    ):
+        symbol = symbol.upper()
+        if symbol not in {"BTC", "ETH", "SOL"}:
+            raise HTTPException(status_code=422, detail="Symbol must be BTC, ETH, or SOL")
+        cutoff = db_time(_parse_as_of_or_422(as_of))
+        rows = list(session.scalars(
+            select(Candle)
+            .where(Candle.symbol == symbol, Candle.timestamp <= cutoff)
+            .order_by(desc(Candle.timestamp))
+            .limit(min(max(limit, 1), 2000))
+        ))
+        return {
+            "symbol": symbol,
+            "as_of": cutoff.isoformat() + "Z",
+            "candles": [
+                {
+                    "timestamp": row.timestamp.isoformat() + "Z",
+                    "open": row.open,
+                    "high": row.high,
+                    "low": row.low,
+                    "close": row.close,
+                    "volume": row.volume,
+                    "funding_rate": row.funding_rate,
+                    "open_interest": row.open_interest,
+                    "mark_price": row.mark_price,
+                    "source": row.source,
+                }
+                for row in reversed(rows)
+            ],
+        }
+
+    @app.post("/api/runs", dependencies=[Depends(require_operator)])
+    def create_run(body: RunRequest, session: Session = Depends(get_session)):
+        try:
+            return run_analysis(session, body.symbol, body.as_of, active_settings)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        except RuntimeError as error:
+            raise HTTPException(status_code=502, detail=str(error)) from error
+
+    @app.get("/api/runs")
+    def list_runs(limit: int = 30, session: Session = Depends(get_session)):
+        runs = list(session.scalars(
+            select(TradingRun).order_by(desc(TradingRun.created_at)).limit(min(max(limit, 1), 100))
+        ))
+        return [{
+            "id": row.id,
+            "symbol": row.symbol,
+            "as_of": row.as_of.isoformat() + "Z",
+            "status": row.status,
+            "score": row.score,
+            "model_profile": row.model_profile,
+            "cost_usd": row.cost_usd,
+            "latency_ms": row.latency_ms,
+            "result": row.result,
+        } for row in runs]
+
+    @app.get("/api/orders")
+    def list_orders(session: Session = Depends(get_session)):
+        orders = list(session.scalars(select(TradeOrder).order_by(desc(TradeOrder.created_at)).limit(100)))
+        return [order_to_dict(order) for order in orders]
+
+    @app.post("/api/orders/{order_id}/approve", dependencies=[Depends(require_operator)])
+    def approve_order(order_id: str, body: DecisionRequest, session: Session = Depends(get_session)):
+        order = session.get(TradeOrder, order_id)
+        if order is None:
+            raise HTTPException(status_code=404, detail="Order not found")
+        if order.status == "filled":
+            return order_to_dict(order)
+        if order.status != "awaiting_approval":
+            raise HTTPException(status_code=409, detail=f"Order is {order.status}, not awaiting approval")
+        snapshot = read_market_snapshot(session, order.symbol, utc_now())
+        if snapshot is None:
+            raise HTTPException(status_code=503, detail="Market data unavailable")
+        intent = order.intent
+        current_intent = {
+            **intent,
+            "client_order_id": order.client_order_id,
+        }
+        from app.schemas import OrderIntent
+
+        symbol_exposure, total_exposure = _current_exposure(session, order.symbol)
+        kill_switch = _kill_switch_enabled(session)
+        verdict = evaluate_risk(
+            OrderIntent.model_validate(current_intent),
+            snapshot,
+            active_settings,
+            kill_switch=kill_switch,
+            symbol_exposure=symbol_exposure,
+            total_exposure=total_exposure,
+        )
+        if not verdict["passed"]:
+            transition_order(order, "rejected")
+            append_audit(session, "approval_rejected_by_gate", verdict, order.run_id, order.id)
+            session.commit()
+            raise HTTPException(status_code=409, detail={"message": "Risk gate rejected approval", "gate": verdict})
+        if body.reason:
+            append_audit(session, "operator_approved", {"reason": body.reason}, order.run_id, order.id)
+        try:
+            filled = app.state.paper_venue.execute(session, order, snapshot["mark_price"])
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        return order_to_dict(filled)
+
+    @app.post("/api/orders/{order_id}/reject", dependencies=[Depends(require_operator)])
+    def reject_order(order_id: str, body: DecisionRequest, session: Session = Depends(get_session)):
+        order = session.get(TradeOrder, order_id)
+        if order is None:
+            raise HTTPException(status_code=404, detail="Order not found")
+        if order.status != "awaiting_approval":
+            raise HTTPException(status_code=409, detail=f"Order is {order.status}, not awaiting approval")
+        transition_order(order, "rejected")
+        append_audit(
+            session,
+            "operator_rejected",
+            {"reason": body.reason or "Rejected by operator"},
+            order.run_id,
+            order.id,
+        )
+        session.commit()
+        return order_to_dict(order)
+
+    @app.get("/api/kill-switch")
+    def get_kill_switch(session: Session = Depends(get_session)):
+        return {"enabled": _kill_switch_enabled(session)}
+
+    @app.post("/api/kill-switch", dependencies=[Depends(require_operator)])
+    def set_kill_switch(body: KillSwitchRequest, session: Session = Depends(get_session)):
+        setting = session.get(DeskSetting, "kill_switch")
+        if setting is None:
+            setting = DeskSetting(key="kill_switch", value=str(body.enabled).lower())
+            session.add(setting)
+        else:
+            setting.value = str(body.enabled).lower()
+        cancelled_count = 0
+        if body.enabled:
+            pending = list(session.scalars(
+                select(TradeOrder).where(TradeOrder.status == "awaiting_approval")
+            ))
+            for order in pending:
+                transition_order(order, "cancelled")
+                append_audit(session, "kill_switch_cancelled_order", {}, order.run_id, order.id)
+            cancelled_count = len(pending)
+        append_audit(session, "kill_switch_changed", {"enabled": body.enabled})
+        session.commit()
+        return {"enabled": body.enabled, "cancelled_pending_orders": cancelled_count}
+
+    @app.get("/api/desk")
+    def desk_state(session: Session = Depends(get_session)):
+        orders = list(session.scalars(select(TradeOrder).where(TradeOrder.status == "filled")))
+        positions = {}
+        for order in orders:
+            position = positions.setdefault(order.symbol, {"symbol": order.symbol, "quantity": 0.0, "entry_notional": 0.0})
+            sign = 1 if order.side == "buy" else -1
+            quantity = order.notional_usd / (order.fill_price or order.limit_price)
+            position["quantity"] += sign * quantity
+            position["entry_notional"] += order.notional_usd
+        for symbol, position in positions.items():
+            snapshot = read_market_snapshot(session, symbol, utc_now())
+            mark = snapshot["mark_price"] if snapshot else 0
+            position["mark_price"] = mark
+            position["unrealized_pnl"] = (
+                position["quantity"] * mark
+                - position["entry_notional"] * (1 if position["quantity"] >= 0 else -1)
+            )
+            position["funding_paid"] = 0.0
+        return {
+            "network": active_settings.network,
+            "venue": active_settings.venue,
+            "model_profile": active_settings.model_profile,
+            "kill_switch": _kill_switch_enabled(session),
+            "equity_usd": 10_000.0,
+            "positions": [p for p in positions.values() if abs(p["quantity"]) > 1e-10],
+            "open_orders": [order_to_dict(order) for order in session.scalars(
+                select(TradeOrder).where(TradeOrder.status == "awaiting_approval")
+            )],
+            "recent_fills": [order_to_dict(order) for order in session.scalars(
+                select(TradeOrder).where(TradeOrder.status == "filled").order_by(desc(TradeOrder.updated_at)).limit(20)
+            )],
+        }
+
+    @app.get("/api/history")
+    def history(session: Session = Depends(get_session)):
+        runs = list(session.scalars(select(TradingRun).order_by(desc(TradingRun.created_at)).limit(50)))
+        audit = list(session.scalars(select(AuditEvent).order_by(desc(AuditEvent.created_at)).limit(100)))
+        orders = list(session.scalars(select(TradeOrder).where(TradeOrder.status == "filled")))
+        latencies = sorted(order.latency_ms for order in orders if order.latency_ms is not None)
+        return {
+            "runs": [{"id": run.id, "symbol": run.symbol, "status": run.status, "created_at": run.created_at.isoformat() + "Z"} for run in runs],
+            "audit": [{"event_type": row.event_type, "run_id": row.run_id, "order_id": row.order_id, "network": row.network, "detail": row.detail, "created_at": row.created_at.isoformat() + "Z"} for row in audit],
+            "order_latency_ms": {
+                "p50": _percentile(latencies, 0.50),
+                "p95": _percentile(latencies, 0.95),
+                "samples": len(latencies),
+            },
+            "total_model_cost_usd": sum(run.cost_usd for run in runs),
+        }
+
+    @app.post("/api/chat", dependencies=[Depends(require_operator)])
+    def chat(body: ChatRequest, session: Session = Depends(get_session)):
+        question = body.message.strip().lower()
+        if "kill switch" in question:
+            return {
+                "answer": "I can prepare a kill-switch action, but it is not executed from chat. Use the operator kill-switch control to confirm it.",
+                "action": {"type": "kill_switch", "requires_confirmation": True},
+                "sources": [{"type": "api", "path": "/api/kill-switch"}],
+            }
+        if "run analysis" in question or "analyze " in question or "analyse " in question:
+            symbol = next((name for name in ("BTC", "ETH", "SOL") if name.lower() in question), None)
+            if not symbol:
+                return {"answer": "Specify BTC, ETH, or SOL for an analysis run.", "sources": []}
+            return {
+                "answer": f"I can start a {symbol} analysis. Confirm to create a run for operator review.",
+                "action": {"type": "analysis_run", "symbol": symbol, "requires_confirmation": True},
+                "sources": [{"type": "api", "path": "/api/runs"}],
+            }
+        if "funding" in question:
+            requested_symbols = [
+                symbol for symbol in ("BTC", "ETH", "SOL") if symbol.lower() in question
+            ] or ["BTC", "ETH", "SOL"]
+            snapshots = [
+                read_market_snapshot(session, symbol, utc_now())
+                for symbol in requested_symbols
+            ]
+            available = [snapshot for snapshot in snapshots if snapshot is not None]
+            answer = "; ".join(
+                f"{item['symbol']} funding is {item['funding_rate']:.6f} "
+                f"at {item['data_timestamp']} ({item['source']})"
+                for item in available
+            ) or "No timestamped funding data is available."
+            return {
+                "answer": answer,
+                "sources": [
+                    {"type": "market", "path": f"/api/market/{item['symbol']}"}
+                    for item in available
+                ],
+            }
+        if "price" in question or "mark" in question:
+            symbol = next(
+                (name for name in ("BTC", "ETH", "SOL") if name.lower() in question),
+                None,
+            )
+            if symbol:
+                snapshot = read_market_snapshot(session, symbol, utc_now())
+                if snapshot:
+                    return {
+                        "answer": (
+                            f"{symbol} mark is {snapshot['mark_price']:.2f} at "
+                            f"{snapshot['data_timestamp']} ({snapshot['source']})."
+                        ),
+                        "sources": [{"type": "market", "path": f"/api/market/{symbol}"}],
+                    }
+        if "exposure" in question or "position" in question:
+            desk = desk_state(session)
+            return {
+                "answer": f"Paper desk currently has {len(desk['positions'])} open positions. Funding paid is simulated as zero in this build.",
+                "sources": [{"type": "desk", "path": "/api/desk"}],
+            }
+        if "history" in question or "latest run" in question or "explain" in question:
+            run = session.scalar(select(TradingRun).order_by(desc(TradingRun.created_at)).limit(1))
+            if run is None:
+                return {"answer": "There are no stored analysis runs yet.", "sources": []}
+            return {
+                "answer": (
+                    f"Latest stored run {run.id[:8]} analyzed {run.symbol} with status "
+                    f"{run.status} and computed crowding score {run.score:.3f}. "
+                    "The stored result contains the timestamped analyst evidence and risk gate."
+                ),
+                "sources": [{"type": "run", "id": run.id}],
+            }
+        return {
+            "answer": "I can read current desk exposure, explain a stored run, or run analysis for BTC, ETH, or SOL. Unsupported claims are not inferred.",
+            "sources": [{"type": "api", "path": "/api/desk"}],
+        }
+
+    @app.websocket("/api/stream")
+    async def stream_market(websocket: WebSocket):
+        await websocket.accept()
+        try:
+            while True:
+                with session_factory() as session:
+                    snapshots = {
+                        symbol: read_market_snapshot(session, symbol, utc_now())
+                        for symbol in ("BTC", "ETH", "SOL")
+                    }
+                await websocket.send_text(json.dumps({
+                    "type": "market_snapshot",
+                    "network": active_settings.network,
+                    "data": snapshots,
+                }))
+                await asyncio.sleep(5)
+        except WebSocketDisconnect:
+            return
+
+    return app
+
+
+def _kill_switch_enabled(session):
+    row = session.get(DeskSetting, "kill_switch")
+    return row is not None and row.value == "true"
+
+
+def _parse_as_of_or_422(value):
+    try:
+        return parse_as_of(value)
+    except ValueError as error:
+        raise HTTPException(
+            status_code=422,
+            detail="as_of must be a valid ISO-8601 timestamp",
+        ) from error
+
+
+def _current_exposure(session, symbol):
+    orders = list(session.scalars(select(TradeOrder).where(TradeOrder.status == "filled")))
+    symbol_exposure = sum(order.notional_usd for order in orders if order.symbol == symbol)
+    total_exposure = sum(order.notional_usd for order in orders)
+    return symbol_exposure, total_exposure
+
+
+def _percentile(values, q):
+    if not values:
+        return 0.0
+    return values[min(int((len(values) - 1) * q), len(values) - 1)]
+
+
+app = create_app()

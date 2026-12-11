@@ -1,0 +1,57 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-desk}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-perpdesk}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-desk} -d ${POSTGRES_DB:-perpdesk}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - desk-postgres:/var/lib/postgresql/data
+
+  api:
+    build:
+      context: ./backend
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-desk}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-perpdesk}
+      VENUE: ${VENUE:-paper}
+      NETWORK: ${NETWORK:-paper}
+      MODEL_PROFILE: ${MODEL_PROFILE:-demo}
+      OPERATOR_TOKEN: ${OPERATOR_TOKEN:?Set OPERATOR_TOKEN in .env}
+      ALLOW_ORIGINS: ${ALLOW_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      MAINNET_UNLOCKED: "false"
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:0.5b}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      OPENAI_INPUT_COST_PER_MILLION: ${OPENAI_INPUT_COST_PER_MILLION:-0.15}
+      OPENAI_OUTPUT_COST_PER_MILLION: ${OPENAI_OUTPUT_COST_PER_MILLION:-0.60}
+      MAX_ORDER_NOTIONAL: ${MAX_ORDER_NOTIONAL:-1000}
+      MAX_SYMBOL_EXPOSURE: ${MAX_SYMBOL_EXPOSURE:-2000}
+      MAX_TOTAL_EXPOSURE: ${MAX_TOTAL_EXPOSURE:-5000}
+      MAX_LEVERAGE: ${MAX_LEVERAGE:-3}
+      MAX_DAILY_LOSS: ${MAX_DAILY_LOSS:-500}
+      PRICE_BAND_PCT: ${PRICE_BAND_PCT:-0.05}
+      MAX_MARKET_DATA_AGE_SECONDS: ${MAX_MARKET_DATA_AGE_SECONDS:-7200}
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+
+  web:
+    build:
+      context: ./web
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:8000
+    depends_on:
+      - api
+    ports:
+      - "3000:3000"
+
+volumes:
+  desk-postgres:
