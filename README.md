@@ -1,0 +1,139 @@
+# Multi-Agent Perp DEX Trading Desk
+
+A paper-first perpetuals research desk with parallel analysts, a typed order intent, a deterministic risk gate, human approval, an append-only audit trail, and a Next.js operator dashboard.
+
+**New to programming? Start with the [Beginner's Guide](./BEGINNER_GUIDE.md)** for a plain-English project overview, file map, step-by-step run instructions, dashboard walkthrough, and Docker explanation.
+
+For a timed, screen-by-screen presentation script explaining the dashboard and its numbers, see the [Demo Walkthrough](./DEMO_WALKTHROUGH.md).
+
+For a requirement-by-requirement completion report, observed browser results, and remaining work, see [tasks.md](./tasks.md).
+
+> **Safety and data notice:** The included market history and news are synthetic demo data. The only executor is the local paper venue. There is no exchange adapter, live market feed, testnet trading, or mainnet execution in this deliverable. Do not treat its output as investment advice.
+
+## What is implemented
+
+- **API and persistence:** FastAPI, SQLAlchemy, SQLite for local development, and PostgreSQL in Docker Compose. Startup seeds a resumable/idempotent 30-day hourly synthetic history for BTC, ETH, and SOL with candle, funding, open-interest, mark, order-book, and timestamped demo-news fields. Point-in-time queries exclude rows later than the requested cutoff.
+- **Research run:** Three independent analyst functions execute in parallel. Bull/bear scores and the funding/open-interest crowding score are computed in code. The judge profile can be deterministic demo, local Ollama, or OpenAI; model responses are schema-validated and get one repair attempt. Run records include evidence, token usage, estimated cost, and latency.
+- **Order safety:** Candidate intents are typed and checked against symbol, order size, total and symbol exposure, leverage, price band, market freshness, stop-loss, daily-loss input, kill switch, network, and mainnet-lock checks. Passing intents wait for an operator; approval re-runs the gate and then the paper venue fills the order. Repeated approval of an already-filled order returns its existing fill.
+- **Dashboard:** Next.js/TypeScript shows positions, synthetic market snapshots, run detail and agent output, the approval queue, run history, risk-audit events, fill latency, model spend, and a grounded desk copilot. It polls the local API; the API also offers a WebSocket snapshot endpoint.
+- **Controls:** Mutating API endpoints require a bearer operator token. The kill switch cancels pending paper approvals. Testnet and mainnet execution are explicitly blocked; setting a network variable is not an exchange integration.
+
+## Not implemented / submission gaps
+
+This is a working, locally testable paper-mode slice, not a fully connected trading system.
+
+| Assignment capability | Status |
+|---|---|
+| 30-day, resumable point-in-time market history | Implemented with deterministic synthetic data; no real exchange backfill or live stream |
+| Parallel analyst/debate and deterministic risk score | Implemented; analysts are deterministic Python functions |
+| Free/paid model selection and basic token/cost capture | Demo, Ollama, and OpenAI judge profiles supported; no per-role model routing or hard spend budget |
+| Typed intents, configurable hard gate, audit, approvals, kill switch | Implemented for paper orders; daily PnL input is currently zero in the pipeline, so it is not realized-PnL accounting |
+| Venue profiles and order lifecycle | Paper lifecycle only; no Hyperliquid/Lighter adapter, testnet fills, restart reconciliation against a venue, or mainnet account reads |
+| Web UI and historical runs | Implemented for the local API |
+| Copilot with grounded reads and confirmed analysis staging | Basic desk/run reads and confirmed analysis action; no streaming model copilot, risk simulation tool, or order-staging chat flow |
+| PostgreSQL deployment | Compose configuration provided; could not be exercised where Docker is unavailable |
+| Evaluation suite | Sixteen copilot contract cases plus focused risk, data, transition, and API tests; these are not qualitative LLM-quality evaluations |
+| Demo video / testnet proof / public repository / form submission | Not supplied or claimed |
+
+## Requirements
+
+- Python 3.12+
+- Node.js 20.9+ (22 LTS recommended)
+- `uv`
+- Docker Desktop only for the PostgreSQL + full-stack Compose profile
+
+## Run locally (SQLite, paper mode)
+
+1. Copy `.env.example` to `.env` at the project root if you do not already have a project `.env`. For a local-only demo the example token is `local-demo-change-me`; replace it before exposing the service to any network.
+2. Start the API:
+
+   ```bash
+   cd backend
+   uv sync --extra dev
+   uv run uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+   ```
+
+3. In a second terminal, start the dashboard:
+
+   ```bash
+   cd web
+   npm ci
+   NEXT_PUBLIC_API_URL=http://127.0.0.1:8000 npm run dev
+   ```
+
+4. Open <http://localhost:3000>, enter the operator token, run an analysis, inspect the run, then approve or reject a candidate paper order. Approvals are guarded by a second risk check. Use the kill-switch control to cancel all pending approvals.
+
+The local database is `backend/data/desk.db`. No exchange credentials are required for demo mode.
+
+## Run the Compose profile (PostgreSQL)
+
+Create the ignored `.env` file from `.env.example` if needed, change the demo token and database password, then run:
+
+```bash
+docker compose up --build
+```
+
+Open <http://localhost:3000>; API docs are at <http://localhost:8000/docs>. Compose uses PostgreSQL and starts API/UI services. The front-end API URL is set to `http://localhost:8000` because browser requests originate on the host. Docker networking and the Compose profile were not verified in this environment.
+
+## Optional model profiles
+
+- **Demo (default):** `MODEL_PROFILE=demo`. No external model request, zero token/cost.
+- **Ollama:** Set `MODEL_PROFILE=ollama`, configure `OLLAMA_BASE_URL` and `OLLAMA_MODEL`, and ensure the Ollama server/model are available. For local API development the default URL is `http://127.0.0.1:11434`; from Compose, use a host-reachable URL.
+- **OpenAI:** Set `MODEL_PROFILE=openai`, provide `OPENAI_API_KEY` through the ignored `.env` or process environment, and choose `OPENAI_MODEL`. Usage cost is an estimate based on configurable per-million-token rates, not a billing guarantee.
+
+Secrets must not be committed. Model choice only affects the research judge; code-computed scores and the risk gate remain authoritative. If the selected model is unavailable or returns invalid data after one repair attempt, the analysis request fails rather than silently falling back to an apparently successful model result.
+
+## API overview
+
+- `GET /api/health`, `/api/config`, `/api/desk`, `/api/history`
+- `GET /api/market/{symbol}` and `/api/market/{symbol}/candles?as_of=...`
+- `POST /api/runs` — bearer token required
+- `GET /api/runs`, `GET /api/orders`
+- `POST /api/orders/{id}/approve` and `/reject` — bearer token required
+- `GET /api/kill-switch`; `POST /api/kill-switch` — bearer token required
+- `POST /api/chat` — bearer token required
+- `WS /api/stream` — five-second synthetic market snapshots
+
+Use the interactive OpenAPI page at `/docs`. The authorization header format for protected routes is `Bearer <OPERATOR_TOKEN>`.
+
+## Tests and checks
+
+```bash
+cd backend
+uv run pytest
+```
+
+```bash
+cd web
+npm run lint
+npm run build
+```
+
+The backend tests use isolated in-memory SQLite databases. Sixteen deterministic copilot cases check grounding, source references, unknown requests, and confirmation gates. These are endpoint contract tests, not human-rated LLM evaluations. The Docker/PostgreSQL runtime and any live/testnet venue remain unverified and intentionally disabled.
+
+## Project layout
+
+```text
+backend/
+  app/
+    agents.py          Parallel research, debate, intent generation, run persistence
+    database.py        SQLAlchemy tables and SQLite/PostgreSQL engine setup
+    main.py            FastAPI routes, auth, audit, approval and WebSocket endpoint
+    market.py          Synthetic seed/backfill and point-in-time market snapshots
+    model_gateway.py   Demo/Ollama/OpenAI research-judge profiles
+    risk.py            Deterministic hard risk gate
+    schemas.py         Typed request and order-intent models
+    settings.py        Environment/.env configuration
+    venue.py           Paper order-state transitions and fills
+  tests/               API lifecycle, risk, data, execution, pipeline, and 16 copilot eval cases
+web/
+  src/app/page.tsx     Operator dashboard and desk copilot
+  src/app/globals.css  Dashboard styling and responsive layout
+docker-compose.yml     PostgreSQL + API + web local stack
+.env.example           Local example settings (contains demo-only credentials)
+DECISIONS.md           Design choices, limitations, and safety rationale
+```
+
+## Assignment handoff
+
+The assignment mentions a Google Form, public GitHub URL, demo video, and testnet evidence. Those external actions are not completed: no form URL/destination, repository destination, testnet credentials, or authorization were provided. This README reports the implementation honestly and does not claim live execution evidence.
